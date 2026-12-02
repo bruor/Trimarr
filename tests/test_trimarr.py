@@ -722,6 +722,63 @@ class TestTrimarrPlugin(unittest.TestCase):
         self.assertIn("WARNING:", cm_err.output[0])
         self.assertIn("Redis unavailable", cm_err.output[0])
 
+    def test_import_module_waits_for_partially_initialized_module(self):
+        """Verify _import_module blocks on Python's import lock while another thread initializes a module."""
+        import importlib
+        import tempfile
+        import threading
+
+        started = threading.Event()
+        pkg_name = "_trimarr_race_test_pkg"
+        mod_name = f"{pkg_name}.views"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pkg_dir = os.path.join(tmpdir, pkg_name)
+            os.makedirs(pkg_dir)
+            with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("")
+            with open(os.path.join(pkg_dir, "views.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    "import sys\n"
+                    "import time\n"
+                    "sys._trimarr_race_started.set()\n"
+                    "time.sleep(0.08)\n"
+                    "def _get_m3u_profile():\n"
+                    "    return 'ready'\n"
+                )
+
+            sys._trimarr_race_started = started
+            sys.path.insert(0, tmpdir)
+            importlib.invalidate_caches()
+            errors = []
+
+            def loader():
+                try:
+                    importlib.import_module(mod_name)
+                except Exception as exc:
+                    errors.append(exc)
+
+            try:
+                t = threading.Thread(target=loader)
+                t.start()
+                self.assertTrue(started.wait(timeout=2.0), "Background import did not start in time")
+
+                # Module is now in sys.modules but partially initialized; _import_module must wait
+                mod = self.plugin_mod.Plugin._import_module(mod_name)
+                t.join(timeout=2.0)
+
+                self.assertEqual(errors, [])
+                self.assertIsNotNone(mod)
+                self.assertTrue(hasattr(mod, "_get_m3u_profile"))
+                self.assertEqual(mod._get_m3u_profile(), "ready")
+            finally:
+                if tmpdir in sys.path:
+                    sys.path.remove(tmpdir)
+                sys.modules.pop(mod_name, None)
+                sys.modules.pop(pkg_name, None)
+                if hasattr(sys, "_trimarr_race_started"):
+                    delattr(sys, "_trimarr_race_started")
+
 
 if __name__ == "__main__":
     unittest.main()

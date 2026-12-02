@@ -27,7 +27,18 @@ jobs:
       - name: Determine release version
         id: version
         run: |
-          RELEASE_VER=$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"].strip())')
+          RELEASE_VER=$(python3 - <<'EOF'
+          import json, re
+          manifest_ver = json.load(open("plugin.json", encoding="utf-8"))["version"].strip()
+          with open("plugin.py", encoding="utf-8") as f:
+              m = re.search(r'^\s*version\s*=\s*"([^"]+)"', f.read(), re.M)
+          py_ver = m.group(1).strip() if m else ""
+          assert manifest_ver and manifest_ver == py_ver, (
+              f"Version mismatch between plugin.json ({manifest_ver}) and plugin.py ({py_ver})"
+          )
+          print(manifest_ver)
+          EOF
+          )
           TAG="v${RELEASE_VER}"
           echo "version=${RELEASE_VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"

@@ -10,6 +10,8 @@ Trimarr is a standalone Python plugin for Dispatcharr that performs least-connec
 
 ## Development Guidelines
 - Keep `version` synchronized between `plugin.json` and `Plugin.version` in `plugin.py`.
+- **Manifest-driven releases:** `.github/workflows/release.yml` only creates a new `v<version>` GitHub Release and `trimarr.zip` when `v<version>` does not already exist on `origin`. Always bump `version` (`X.Y.Z`) in both `plugin.json` and `plugin.py` when shipping plugin changes for release.
+- Import Dispatcharr internal modules via `importlib.import_module(...)` (not `sys.modules.get(...)` before importing) to avoid partial-module races during concurrent worker/leader startup.
 - Keep all runtime dependencies self-contained (stdlib + Dispatcharr's existing Python environment) for clean `trimarr.zip` packaging.
 - Preserve compatibility with Dispatcharr's `PluginConfig` live settings, `ServerGroup` shared pools, VOD session stickiness, and timeshift timezone behavior.
 

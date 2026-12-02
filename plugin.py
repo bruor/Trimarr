@@ -1,4 +1,5 @@
 import copy
+import importlib
 import logging
 import os
 import random
@@ -148,7 +149,7 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
 
 class Plugin:
     name = "Trimarr"
-    version = "1.1.0"
+    version = "1.1.1"
     description = (
         "Load-balances provider connections across all active M3U account profiles "
         "using least-connections selection instead of linear failover."
@@ -266,14 +267,11 @@ class Plugin:
 
     @staticmethod
     def _import_module(module_path: str):
-        mod = sys.modules.get(module_path)
-        if mod is None:
-            try:
-                __import__(module_path)
-                mod = sys.modules.get(module_path)
-            except ImportError:
-                return None
-        return mod
+        """Import a module via importlib so Python's import lock waits for in-flight initialization."""
+        try:
+            return importlib.import_module(module_path)
+        except ImportError:
+            return None
 
     @staticmethod
     def _get_redis_client():
