@@ -1,16 +1,34 @@
-# Trimarr — Least-Connections Profile Load Balancer for Dispatcharr
+# Trimarr — Least-Connections Load Balancer for Dispatcharr
 
-**Trimarr** is a native [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that changes how provider profile credentials (`M3UAccountProfile`) are selected when opening new upstream connections.
+**Trimarr** is a native [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) plugin that balances Live TV, VOD, and Catch-Up streams evenly across all active credentials (`M3UAccountProfile`) on your M3U provider accounts instead of maxing out your primary credential first.
 
-## The Problem: Default Linear Failover
+---
 
-Out of the box, Dispatcharr orders an M3U account's active profiles with the **Default** profile first, followed by secondary profiles (`cred2`, `cred3`, etc.) in database order:
+## Why Trimarr?
 
-```python
-profiles = [default_profile] + [obj for obj in m3u_profiles if not obj.is_default]
+Out of the box, Dispatcharr opens connections linearly: it fills your **Default** credential (`cred1`) up to `max_streams` before touching `cred2` or `cred3`. That wears out a single login, leaves backup logins idle, and can trigger provider rate limits or uneven concurrent-stream pressure.
+
+**Trimarr** intercepts Dispatcharr's profile selection at runtime and picks the active credential with available capacity that currently has the **fewest active connections**.
+
+```mermaid
+flowchart LR
+    subgraph Linear["Default Dispatcharr (Linear Failover)"]
+        direction TB
+        L1["Stream 1, 2, 3"] --> LC1["cred1 (3/3 FULL)"]
+        L2["Stream 4"] --> LC2["cred2 (1/3)"]
+        LC3["cred3 (0/3 IDLE)"]
+    end
+
+    subgraph Balanced["With Trimarr (Least-Connections)"]
+        direction TB
+        T1["Stream 1"] --> TC1["cred1 (1/3)"]
+        T2["Stream 2"] --> TC2["cred2 (1/3)"]
+        T3["Stream 3"] --> TC3["cred3 (1/3)"]
+        T4["Stream 4"] --> TC1b["cred1 (2/3)"]
+    end
+
+    style Balanced stroke:#2563eb,stroke-width:3px
 ```
-
-When streams are started, Dispatcharr always consumes connections from the primary `default_profile` until it reaches `max_streams`, and only then fails over to `cred2`, and then `cred3`:
 
 | Connection # | Default Linear Failover (`max_streams=3`) | **With Trimarr (Least-Connections)** |
 | :--- | :--- | :--- |
@@ -19,57 +37,89 @@ When streams are started, Dispatcharr always consumes connections from the prima
 | **Stream 3** | `cred1` (`3/3`), `cred2` (`0/3`), `cred3` (`0/3`) | `cred1` (`1/3`), `cred2` (`1/3`), **`cred3` (`1/3`)** |
 | **Stream 4** | `cred1` (`3/3`), **`cred2` (`1/3`)**, `cred3` (`0/3`) | **`cred1` (`2/3`)**, `cred2` (`1/3`), `cred3` (`1/3`) |
 
-## Features
+---
 
-- **Least-Connections Load Balancing**: Always selects the active profile with available capacity that currently has the **fewest active connections** in Redis (`profile_connections:{id}`).
-- **ServerGroup Shared Pool Awareness**: Accounts for shared credential counters (`server_group_connections:{group_id}:{fingerprint}`) when profiles belong to a `ServerGroup`, using `max(profile_connections, credential_connections)` as the effective load.
-- **Full Dispatcharr Coverage**:
-  - **Live TV Channels** (`Channel.get_stream` — Proxy, FFmpeg/Transcode, and Redirect modes)
-  - **Direct Stream & Channel Previews** (`Stream.get_stream`, `pick_stream_m3u_profile_id`)
-  - **Live Stream Switching & Failover** (`get_stream_info_for_switch`, `get_alternate_streams`)
-  - **VOD Movies & Series Episodes** (`_get_m3u_profile`, while preserving existing VOD session stickiness for mid-playback HTTP `Range` requests)
-  - **Timeshift / Catch-up TV** (`_prepare_catchup_stream_attempt`, while preserving the default profile's `server_info` timezone)
-  - **User Profile Allowlists** (`get_allowed_m3u_profiles`)
-- **Configurable Tie-Breaker**:
-  - **Default Profile First (`default_first`)**: Deterministic tie-breaking (default profile first, then ascending profile ID).
-  - **Lowest Capacity Utilization Ratio (`utilization`)**: Prefers the profile with the lowest `active / max_streams` percentage when tied on raw connection count.
-  - **Random (`random`)**: Randomly selects among tied least-used profiles so even single-stream bursts distribute wear across all credentials over time.
-- **Zero-Restart Live Configuration**: Reads settings directly from Dispatcharr's `PluginConfig` database model so changes in the Web UI apply immediately across all uWSGI worker processes.
+## How Trimarr Fits Into the Ecosystem
+
+**Trimarr** works purely inside Dispatcharr and requires **no external services**. When paired with its sibling tools — **[Fencerr](https://github.com/bruor/Fencerr)** (Emby `.strm` bridge) and **[Skimmarr](https://github.com/bruor/Skimmarr)** (on-demand VOD caching proxy) — every upstream connection Dispatcharr actually needs to open is automatically balanced across your provider profiles.
+
+```mermaid
+flowchart LR
+    Players["XC Players / Emby"] -->|"Optional: .strm bridge"| Fencerr["Fencerr (Optional)"]
+    Players -->|"Live TV / VOD / Catch-Up"| Dispatcharr
+    Fencerr -->|"XC catalog & /play redirects"| Dispatcharr
+
+    subgraph Dispatcharr["Dispatcharr"]
+        Trimarr["Trimarr Plugin (This Repo)"]
+        FencerrPlug["Fencerr Plugin (Optional)"]
+        SkimmarrPlug["Skimmarr Plugin (Optional)"]
+    end
+
+    Dispatcharr <-->|"Optional: VOD cache & prehydration"| Skimmarr["Skimmarr (Optional)"]
+    Dispatcharr -->|"Least-connections profile selection"| Providers["Upstream IPTV / XC Providers"]
+
+    style Trimarr stroke:#2563eb,stroke-width:3px
+    style Fencerr stroke-dasharray: 5 5
+    style FencerrPlug stroke-dasharray: 5 5
+    style SkimmarrPlug stroke-dasharray: 5 5
+    style Skimmarr stroke-dasharray: 5 5
+```
+
+### Deployment Scenarios
+
+| Scenario | Components Used | What You Get |
+| :--- | :--- | :--- |
+| **Recommended Full Stack** | Dispatcharr + **Trimarr** + [Skimmarr](https://github.com/bruor/Skimmarr) + [Fencerr](https://github.com/bruor/Fencerr) | **Trimarr** spreads Live TV, Catch-Up, and cache-miss VOD streams across all logins; Skimmarr eliminates repeat upstream hits with local/S3 VOD caching and episode prehydration; Fencerr exposes libraries cleanly to Emby. |
+| **Partial (With Skimmarr *or* Fencerr)** | Dispatcharr + **Trimarr** + *either* Skimmarr *or* Fencerr | Use **Trimarr** + Skimmarr for native XC players (TiviMate, IPTV Deck, etc.) with cached VOD, or **Trimarr** + Fencerr to feed an Emby library directly from balanced Dispatcharr connections. |
+| **Standalone (Dispatcharr Only)** | Dispatcharr + **Trimarr** | Zero extra containers or setup — drop-in least-connections balancing for Live TV, VOD, previews, failover, and Catch-Up across any multi-profile M3U account or shared `ServerGroup`. |
+
+---
+
+## Key Features
+
+- **Least-Connections Profile Selection:** Automatically picks the active profile with available slots that has the fewest active connections in Dispatcharr's Redis pool counters.
+- **Shared Pool (`ServerGroup`) Awareness:** Accounts for shared credential limits across grouped profiles so a profile sharing credentials with another active stream isn't mistakenly treated as empty.
+- **Complete Dispatcharr Stream Coverage:** Works across Live TV channels (Proxy, FFmpeg/Transcode, Redirect), direct stream previews, channel switching/failover, VOD movies & series, Catch-Up / Timeshift, and user profile allowlists.
+- **Safe Session & Timezone Handling:** Preserves existing sticky VOD sessions for mid-playback HTTP `Range` seeks and keeps the default profile's timezone intact for Catch-Up / Timeshift streams.
+- **Configurable Tie-Breakers:** Choose deterministic default-first ordering, lowest capacity utilization percentage (`active / max_streams`), or random distribution across tied logins.
+- **Live UI Configuration & Diagnostics:** Settings changes apply immediately across workers with no Dispatcharr restart, and built-in UI actions let you verify hooks and inspect live per-profile counts anytime.
 
 ---
 
 ## Installation
 
-1. Download `trimarr.zip` from the latest GitHub Release.
-2. In Dispatcharr, navigate to **Settings → Plugins → Import Plugin** and upload `trimarr.zip`.
-3. Enable **Trimarr**.
+1. Download `trimarr.zip` from the [latest GitHub Release](https://github.com/bruor/Trimarr/releases/latest).
+2. In Dispatcharr, go to **Settings → Plugins → Import Plugin** and upload `trimarr.zip`.
+3. Toggle **Trimarr** to **Enabled**.
 
 ---
 
 ## Configuration & Actions
 
 ### Settings
+
 | Setting | Default | Description |
 | :--- | :--- | :--- |
-| **Enable Trimarr Load Balancer** (`enabled`) | `true` | Master toggle to enable least-connections profile selection. When disabled, Dispatcharr immediately reverts to standard linear failover. |
-| **Tie-Breaker Strategy** (`tie_breaker`) | `default_first` | How ties are broken when multiple profiles share the lowest active connection count (`default_first`, `utilization`, or `random`). |
-| **Logging Level** (`log_level`) | `standard` | Controls what Trimarr writes to Dispatcharr's logs: `standard` (overrides, lifecycle & warnings), `verbose` (all evaluations, stickiness & overrides), or `errors` (warnings & failures only). |
+| **Enable Trimarr Load Balancer** (`enabled`) | `true` | Master toggle for least-connections selection. Disabling reverts immediately to Dispatcharr's default linear failover without restarting. |
+| **Tie-Breaker Strategy** (`tie_breaker`) | `default_first` | How ties are broken when multiple profiles share the lowest active count: `default_first` (default profile, then ID), `utilization` (lowest `active / max_streams` ratio), or `random` (spreads single-stream bursts evenly over time). |
+| **Logging Level** (`log_level`) | `standard` | `standard` (overrides, lifecycle & warnings), `verbose` (all evaluations, passthroughs & sticky checks), or `errors` (warnings & failures only). |
 
-### Logging
+### UI Actions
 
-Trimarr writes structured entries to Dispatcharr's central log stream (`[Trimarr]`), so events appear alongside core proxy logs without extra configuration. Under the default `standard` level, Trimarr logs whenever it overrides Dispatcharr's default profile choice and shows the load breakdown across profiles:
+- **Check Hook Status (`status_check`):** Confirms Trimarr is enabled and verifies all runtime hooks are active.
+- **Inspect Profile Load (`inspect_profiles`):** Lists live connection counts (`active / max_streams`) for every active M3U account and shows which profile will be picked next.
+
+### Example Log Output
 
 ```text
 [Trimarr] [live:Channel.get_stream] Account 'Provider Alpha' (id=10): OVERRIDE default 'cred1' (id=101) [cred1*(1/3)] -> selected 'cred2' (id=102) [cred2(0/3)] [tie_breaker=default_first; order: cred2(0/3), cred3(1/3), cred1*(1/3)]
 ```
 
-### UI Actions
-- **Check Status (`status_check`)**: Verifies whether Trimarr is enabled and confirms that all runtime hooks (`queryset_iter`, `channels`, `live_proxy`, `vod_proxy`, `timeshift`, `m3u_utils`) are active.
-- **Inspect Load (`inspect_profiles`)**: Queries all active M3U accounts and displays live Redis connection counts (`active / max_streams`) for every profile along with the profile that will be chosen for the next connection.
-
 ---
 
-## Running Tests
+## Architecture & Development
+
+For technical internals — including hook targets, shallow-copy reordering invariants, Redis key schemas, and `ServerGroup` load math — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ```bash
 python3 -m unittest discover -s tests -v
