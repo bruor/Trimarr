@@ -23,7 +23,7 @@ flowchart LR
         direction TB
         T1["Stream 1"] --> TC1["cred1 (1/3)"]
         T2["Stream 2"] --> TC2["cred2 (1/3)"]
-        T3["Stream 3"] --> TC3["cred3 (1/3)"]
+        T3["Stream 3"] --> TC3["cred3 (2/3)"]
         T4["Stream 4"] --> TC1b["cred1 (2/3)"]
     end
 
