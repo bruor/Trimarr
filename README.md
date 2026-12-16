@@ -10,26 +10,6 @@ Out of the box, Dispatcharr opens connections linearly: it fills your **Default*
 
 **Trimarr** intercepts Dispatcharr's profile selection at runtime and picks the active credential with available capacity that currently has the **fewest active connections**.
 
-```mermaid
-flowchart LR
-    subgraph Linear["Default Dispatcharr (Linear Failover)"]
-        direction TB
-        L1["Stream 1, 2, 3"] --> LC1["cred1 (3/3 FULL)"]
-        L2["Stream 4"] --> LC2["cred2 (1/3)"]
-        LC3["cred3 (0/3 IDLE)"]
-    end
-
-    subgraph Balanced["With Trimarr (Least-Connections)"]
-        direction TB
-        T1["Stream 1"] --> TC1["cred1 (1/3)"]
-        T2["Stream 2"] --> TC2["cred2 (1/3)"]
-        T3["Stream 3"] --> TC3["cred3 (2/3)"]
-        T4["Stream 4"] --> TC1b["cred1 (2/3)"]
-    end
-
-    style Balanced stroke:#2563eb,stroke-width:3px
-```
-
 | Connection # | Default Linear Failover (`max_streams=3`) | **With Trimarr (Least-Connections)** |
 | :--- | :--- | :--- |
 | **Stream 1** | `cred1` (`1/3`), `cred2` (`0/3`), `cred3` (`0/3`) | `cred1` (`1/3`), `cred2` (`0/3`), `cred3` (`0/3`) |
