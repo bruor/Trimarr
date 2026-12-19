@@ -1007,6 +1007,68 @@ class Plugin:
                         return _fn(*args, **kwargs)
 
                 wrapped = wrapped_get_stream_info_for_switch
+            elif fn_name == "pick_stream_m3u_profile_id":
+
+                @wraps(orig_fn)
+                def wrapped_pick_stream_m3u_profile_id(
+                    stream, allowed_m3u_profiles=None, *args, _fn=orig_fn, **kwargs
+                ):
+                    if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                        return _fn(stream, allowed_m3u_profiles, *args, **kwargs)
+                    account = getattr(stream, "m3u_account", None) if stream else None
+                    if (
+                        account is not None
+                        and getattr(account, "is_active", False)
+                        and hasattr(stream, "_scoped_preview_assignment_is_reusable")
+                    ):
+                        redis_client = ACTIVE_PLUGIN._get_redis_client()
+                        if redis_client is not None:
+                            try:
+                                if allowed_m3u_profiles is not None:
+                                    preview_candidates = [
+                                        p
+                                        for p in allowed_m3u_profiles.get(account.id, [])
+                                        if getattr(p, "is_active", True)
+                                    ]
+                                else:
+                                    with _pause_selection_context():
+                                        m3u_profiles = list(
+                                            account.profiles.filter(is_active=True)
+                                        )
+                                    default_profile = next(
+                                        (
+                                            p
+                                            for p in m3u_profiles
+                                            if getattr(p, "is_default", False)
+                                        ),
+                                        None,
+                                    )
+                                    preview_candidates = (
+                                        m3u_profiles if default_profile is not None else []
+                                    )
+                                for prof in preview_candidates:
+                                    scoped_key = f"stream_profile:{stream.id}:p{prof.id}"
+                                    if redis_client.get(
+                                        scoped_key
+                                    ) and stream._scoped_preview_assignment_is_reusable(
+                                        redis_client, prof.id
+                                    ):
+                                        ACTIVE_PLUGIN._log_detail(
+                                            "[live:pick_stream_m3u_profile_id] %s: reusing active preview on %s.",
+                                            ACTIVE_PLUGIN._describe_account(
+                                                account, preview_candidates
+                                            ),
+                                            ACTIVE_PLUGIN._profile_label(prof),
+                                        )
+                                        return prof.id
+                            except Exception:
+                                pass
+                    with _profile_selection_context(
+                        source="live:pick_stream_m3u_profile_id"
+                    ):
+                        return _fn(stream, allowed_m3u_profiles, *args, **kwargs)
+
+                wrapped = wrapped_pick_stream_m3u_profile_id
             else:
 
                 def _make_wrapper(name, fn):
@@ -1083,32 +1145,6 @@ class Plugin:
                     restrict_to_profile_ids=restrict_to_profile_ids,
                 )
 
-            # If session_id already has an active persistent VOD connection, let
-            # the original function reuse it so HTTP Range requests stay sticky.
-            if session_id:
-                try:
-                    conn_data = redis_client.hgetall(f"vod_persistent_connection:{session_id}")
-                    sticky_pid = conn_data.get("m3u_profile_id") or conn_data.get(
-                        b"m3u_profile_id"
-                    )
-                    if conn_data and sticky_pid:
-                        if isinstance(sticky_pid, bytes):
-                            sticky_pid = sticky_pid.decode("utf-8", errors="replace")
-                        ACTIVE_PLUGIN._log_detail(
-                            "[vod] %s: preserving sticky session '%s' on profile id=%s.",
-                            ACTIVE_PLUGIN._describe_account(m3u_account),
-                            session_id,
-                            sticky_pid,
-                        )
-                        return orig_get_m3u_profile(
-                            m3u_account,
-                            profile_id,
-                            session_id=session_id,
-                            restrict_to_profile_ids=restrict_to_profile_ids,
-                        )
-                except Exception:
-                    pass
-
             try:
                 M3UAccountProfile = getattr(vod_views, "M3UAccountProfile", None)
                 if M3UAccountProfile is not None and hasattr(M3UAccountProfile, "objects"):
@@ -1124,6 +1160,46 @@ class Plugin:
                         for p in m3u_account.profiles.filter(is_active=True)
                         if restrict_to_profile_ids is None or p.id in restrict_to_profile_ids
                     ]
+
+                # If session_id already has an active persistent VOD connection bound to an
+                # active allowed candidate, delegate so HTTP Range requests stay sticky.
+                if session_id:
+                    try:
+                        conn_data = redis_client.hgetall(
+                            f"vod_persistent_connection:{session_id}"
+                        )
+                        sticky_pid = conn_data.get("m3u_profile_id") or conn_data.get(
+                            b"m3u_profile_id"
+                        )
+                        if conn_data and sticky_pid:
+                            if isinstance(sticky_pid, bytes):
+                                sticky_pid = sticky_pid.decode("utf-8", errors="replace")
+                            candidate_ids = {getattr(p, "id", None) for p in candidates}
+                            try:
+                                sticky_pid_int = int(sticky_pid)
+                            except (TypeError, ValueError):
+                                sticky_pid_int = None
+                            if sticky_pid_int in candidate_ids:
+                                ACTIVE_PLUGIN._log_detail(
+                                    "[vod] %s: preserving sticky session '%s' on profile id=%s.",
+                                    ACTIVE_PLUGIN._describe_account(m3u_account),
+                                    session_id,
+                                    sticky_pid_int,
+                                )
+                                return orig_get_m3u_profile(
+                                    m3u_account,
+                                    profile_id,
+                                    session_id=session_id,
+                                    restrict_to_profile_ids=restrict_to_profile_ids,
+                                )
+                            ACTIVE_PLUGIN._log_detail(
+                                "[vod] %s: sticky session '%s' profile id=%s unavailable/disallowed, reselecting least-used.",
+                                ACTIVE_PLUGIN._describe_account(m3u_account),
+                                session_id,
+                                sticky_pid,
+                            )
+                    except Exception:
+                        pass
 
                 has_default = any(getattr(p, "is_default", False) for p in candidates)
                 if not has_default and restrict_to_profile_ids is None:
@@ -1152,11 +1228,13 @@ class Plugin:
                         candidate, load_snapshot, redis_client
                     )
                     if has_cap:
+                        # Restrict strictly to this candidate so a capacity race returns None
+                        # instead of falling through linearly to Dispatcharr's default_profile.
                         result = orig_get_m3u_profile(
                             m3u_account,
                             candidate.id,
-                            session_id=session_id,
-                            restrict_to_profile_ids=restrict_to_profile_ids,
+                            session_id=None,
+                            restrict_to_profile_ids=[candidate.id],
                         )
                         if result and result[0]:
                             ACTIVE_PLUGIN._log_selection_decision(
@@ -1531,15 +1609,45 @@ class Plugin:
         states["channels"] = bool(
             channels_mod is not None
             and hasattr(channels_mod, "Channel")
-            and getattr(channels_mod.Channel.get_stream, "_is_trimarr_patched", False)
+            and getattr(
+                getattr(channels_mod.Channel, "get_stream", None),
+                "_is_trimarr_patched",
+                False,
+            )
+            and hasattr(channels_mod, "Stream")
+            and getattr(
+                getattr(channels_mod.Stream, "get_stream", None),
+                "_is_trimarr_patched",
+                False,
+            )
         )
 
         url_utils = sys.modules.get("apps.proxy.live_proxy.url_utils")
-        states["live_proxy"] = bool(
+        live_proxy_ok = bool(
             url_utils is not None
-            and hasattr(url_utils, "pick_stream_m3u_profile_id")
-            and getattr(url_utils.pick_stream_m3u_profile_id, "_is_trimarr_patched", False)
+            and all(
+                getattr(getattr(url_utils, fn_name, None), "_is_trimarr_patched", False)
+                for fn_name in (
+                    "pick_stream_m3u_profile_id",
+                    "get_stream_info_for_switch",
+                    "get_alternate_streams",
+                )
+            )
         )
+        if live_proxy_ok:
+            for mod_path, fn_names in _LIVE_PROXY_CONSUMER_BINDINGS:
+                mod = sys.modules.get(mod_path)
+                if mod is None:
+                    continue
+                for fn_name in fn_names:
+                    if hasattr(mod, fn_name) and not getattr(
+                        getattr(mod, fn_name, None), "_is_trimarr_patched", False
+                    ):
+                        live_proxy_ok = False
+                        break
+                if not live_proxy_ok:
+                    break
+        states["live_proxy"] = live_proxy_ok
 
         vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
         states["vod_proxy"] = bool(
@@ -1576,35 +1684,50 @@ class Plugin:
 
         if action == "status_check":
             hook_states = self._get_hook_states()
+            all_hooked = all(hook_states.values())
             any_hooked = any(hook_states.values())
-            config = self._get_plugin_config()
-            enabled = self.is_enabled()
+            config, db_available = self._lookup_plugin_config()
+            enabled = self.is_enabled(_config=config, _db_available=db_available)
             tie_breaker = self.get_setting("tie_breaker", "default_first", _config=config)
             log_level = self._get_log_level(_config=config)
+
+            if enabled and all_hooked:
+                result_status = "ok"
+                state_label = "ACTIVE"
+            elif enabled and any_hooked:
+                result_status = "partial"
+                state_label = "PARTIALLY HOOKED"
+            elif not enabled:
+                result_status = "ok"
+                state_label = "DISABLED"
+            else:
+                result_status = "partial"
+                state_label = "UNHOOKED"
 
             hook_summary = ", ".join(
                 f"{k}={'ok' if v else 'unhooked'}" for k, v in hook_states.items()
             )
             self._log_lifecycle(
-                "Action status_check: enabled=%s, hooked=%s, tie_breaker=%s, log_level=%s",
+                "Action status_check: status=%s, enabled=%s, all_hooked=%s, tie_breaker=%s, log_level=%s",
+                result_status,
                 enabled,
-                any_hooked,
+                all_hooked,
                 tie_breaker,
                 log_level,
                 log_level=log_level,
                 act_logger=act_logger,
             )
             return {
-                "status": "ok",
+                "status": result_status,
                 "is_enabled": enabled,
-                "is_hooked": any_hooked,
+                "is_hooked": all_hooked,
                 "hook_states": hook_states,
                 "tie_breaker": tie_breaker,
                 "log_level": log_level,
                 "message": (
-                    f"Trimarr is {'ACTIVE' if (enabled and any_hooked) else 'DISABLED or unhooked'} "
+                    f"Trimarr is {state_label} "
                     f"(tie_breaker={tie_breaker}, log_level={log_level}). "
-                    f"Hooks: [{hook_summary}]"
+                    f"Hooks (executing Celery worker): [{hook_summary}]"
                 ),
             }
 
@@ -1613,9 +1736,15 @@ class Plugin:
                 from apps.m3u.models import M3UAccount
 
                 redis_client = self._get_redis_client()
-                accounts = M3UAccount.objects.filter(is_active=True).prefetch_related(
-                    "profiles"
-                )
+                redis_available = redis_client is not None
+                config, _db_avail = self._lookup_plugin_config()
+                acct_qs = M3UAccount.objects.filter(is_active=True)
+                if (
+                    hasattr(acct_qs, "select_related")
+                    and not type(acct_qs).__module__.startswith("unittest.mock")
+                ):
+                    acct_qs = acct_qs.select_related("server_group")
+                accounts = acct_qs.prefetch_related("profiles")
                 account_summaries = []
                 lines = []
 
@@ -1626,42 +1755,62 @@ class Plugin:
                     if not active_profiles:
                         continue
 
-                    config, _db_avail = self._lookup_plugin_config()
-                    load_snapshot = self._snapshot_profile_loads(active_profiles, redis_client)
-                    sorted_profiles = self.sort_profiles_least_used(
-                        active_profiles,
-                        redis_client,
-                        _config=config,
-                        _load_snapshot=load_snapshot,
+                    has_active_default = any(
+                        getattr(p, "is_default", False) for p in active_profiles
+                    )
+                    load_snapshot = (
+                        self._snapshot_profile_loads(active_profiles, redis_client)
+                        if redis_available
+                        else None
+                    )
+                    sorted_profiles = (
+                        self.sort_profiles_least_used(
+                            active_profiles,
+                            redis_client,
+                            _config=config,
+                            _load_snapshot=load_snapshot,
+                        )
+                        if redis_available
+                        else active_profiles
                     )
                     next_profile = None
                     prof_details = []
 
                     for p in sorted_profiles:
-                        _prof_c, _cred_c, count, has_cap = self._get_snapshot_entry(
-                            p, load_snapshot, redis_client
-                        )
-                        if next_profile is None and has_cap:
+                        if redis_available:
+                            prof_c, cred_c, count, has_cap = self._get_snapshot_entry(
+                                p, load_snapshot, redis_client
+                            )
+                        else:
+                            prof_c, cred_c, count, has_cap = 0, 0, 0, True
+                        if has_active_default and next_profile is None and has_cap:
                             next_profile = p
-                        max_label = "unlimited" if (p.max_streams or 0) == 0 else str(p.max_streams)
-                        prof_details.append(
-                            {
-                                "id": p.id,
-                                "name": p.name,
-                                "is_default": bool(p.is_default),
-                                "active_connections": count,
-                                "max_streams": p.max_streams,
-                                "has_capacity": has_cap,
-                            }
-                        )
+                        detail = {
+                            "id": p.id,
+                            "name": p.name,
+                            "is_default": bool(p.is_default),
+                            "active_connections": count,
+                            "max_streams": p.max_streams,
+                            "has_capacity": has_cap,
+                        }
+                        if cred_c > prof_c:
+                            detail["local_connections"] = prof_c
+                            detail["group_connections"] = cred_c
+                        prof_details.append(detail)
 
-                    next_label = (
-                        f"{next_profile.name} (id={next_profile.id})"
-                        if next_profile
-                        else "NONE (all at capacity)"
-                    )
+                    if not has_active_default:
+                        next_label = "NONE (no active default profile)"
+                    elif next_profile is not None:
+                        next_label = f"{next_profile.name} (id={next_profile.id})"
+                    else:
+                        next_label = "NONE (all at capacity)"
                     prof_str = ", ".join(
                         f"{d['name']}: {d['active_connections']}/{'inf' if d['max_streams'] == 0 else d['max_streams']}"
+                        + (
+                            f" (local={d['local_connections']}, group={d['group_connections']})"
+                            if "group_connections" in d
+                            else ""
+                        )
                         for d in prof_details
                     )
                     lines.append(f"{account.name} -> Next: {next_label} [{prof_str}]")
@@ -1669,6 +1818,7 @@ class Plugin:
                         {
                             "account_id": account.id,
                             "account_name": account.name,
+                            "has_active_default": has_active_default,
                             "next_profile_id": next_profile.id if next_profile else None,
                             "next_profile_name": next_profile.name if next_profile else None,
                             "profiles": prof_details,
@@ -1680,9 +1830,22 @@ class Plugin:
                     if lines
                     else "No active M3U accounts with active profiles found."
                 )
-                self._log_detail("Action inspect_profiles: %s", msg, act_logger=act_logger)
+                result_status = "ok"
+                if not redis_available:
+                    result_status = "partial"
+                    msg = (
+                        "WARNING: Redis unavailable; counts shown as 0/N (fallback order). "
+                        + msg
+                    )
+                self._log_detail(
+                    "Action inspect_profiles: %s",
+                    msg,
+                    log_level=self._get_log_level(_config=config),
+                    act_logger=act_logger,
+                )
                 return {
-                    "status": "ok",
+                    "status": result_status,
+                    "redis_available": redis_available,
                     "accounts": account_summaries,
                     "message": msg,
                 }
