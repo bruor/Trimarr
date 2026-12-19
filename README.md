@@ -59,10 +59,11 @@ flowchart LR
 
 - **Least-Connections Profile Selection:** Automatically picks the active profile with available slots that has the fewest active connections in Dispatcharr's Redis pool counters.
 - **Shared Pool (`ServerGroup`) Awareness:** Accounts for shared credential limits across grouped profiles so a profile sharing credentials with another active stream isn't mistakenly treated as empty.
-- **Complete Dispatcharr Stream Coverage:** Works across Live TV channels (Proxy, FFmpeg/Transcode, Redirect), direct stream previews, channel switching/failover, VOD movies & series, Catch-Up / Timeshift, and user profile allowlists.
-- **Safe Session & Timezone Handling:** Preserves existing sticky VOD sessions for mid-playback HTTP `Range` seeks and keeps the default profile's timezone intact for Catch-Up / Timeshift streams.
-- **Configurable Tie-Breakers:** Choose deterministic default-first ordering, lowest capacity utilization percentage (`active / max_streams`), or random distribution across tied logins.
-- **Live UI Configuration & Diagnostics:** Settings changes apply immediately across workers with no Dispatcharr restart, and built-in UI actions let you verify hooks and inspect live per-profile counts anytime.
+- **Complete Dispatcharr Stream Coverage:** Works across Live TV channels (Proxy, FFmpeg/Transcode), direct stream previews (reusing already-running previews before picking idle logins), channel switching/automatic failover (including pre-imported `live_proxy` consumer bindings), VOD movies & series, Catch-Up / Timeshift, and user profile allowlists.
+- **Redirect & Unlimited (`max_streams=0`) Note:** Dispatcharr does not increment `profile_connections:{id}` Redis counters for Redirect-mode streams or profiles with `max_streams=0`. Use **`tie_breaker: random`** if you want those connections distributed across profiles instead of defaulting to `cred1`.
+- **Safe Session & Timezone Handling:** Preserves existing sticky VOD sessions for mid-playback HTTP `Range` seeks, reselects cleanly if a sticky profile becomes inactive/disallowed, and keeps the default profile's timezone intact for Catch-Up / Timeshift streams.
+- **Configurable Tie-Breakers:** Choose deterministic default-first ordering, lowest capacity utilization percentage (`active / max_streams`), or random distribution across tied logins (with failover profile pinning so switch lookups stay aligned with the chosen alternate stream).
+- **Live UI Configuration & Diagnostics:** Settings changes apply immediately across workers with no Dispatcharr restart, deleting the plugin fails closed across sibling workers, and built-in UI actions let you verify hooks and inspect live per-profile counts anytime.
 
 ---
 
@@ -86,8 +87,8 @@ flowchart LR
 
 ### UI Actions
 
-- **Check Hook Status (`status_check`):** Confirms Trimarr is enabled and verifies all runtime hooks are active.
-- **Inspect Profile Load (`inspect_profiles`):** Lists live connection counts (`active / max_streams`) for every active M3U account and shows which profile will be picked next.
+- **Check Hook Status (`status_check`):** Confirms Trimarr is enabled and verifies all runtime hooks on the executing Dispatcharr Celery worker process (reports `partial` if any target is unhooked).
+- **Inspect Profile Load (`inspect_profiles`):** Lists live connection counts (`active / max_streams`, plus `local`/`group` breakdown for shared `ServerGroup` pools) for every active M3U account and shows which profile will be picked next (warns if Redis is unavailable or an account lacks an active default profile).
 
 ### Example Log Output
 

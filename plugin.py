@@ -280,7 +280,7 @@ def _reorder_profiles_for_default_walk(
 
 class Plugin:
     name = "Trimarr"
-    version = "1.1.1"
+    version = "1.2.0"
     description = (
         "Load-balances provider connections across all active M3U account profiles "
         "using least-connections selection instead of linear failover."

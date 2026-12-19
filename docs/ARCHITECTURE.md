@@ -27,12 +27,12 @@ Trimarr replaces that linear walk order with **least-connections selection** acr
 | :--- | :--- | :--- |
 | `queryset_iter` | `django.db.models.query.QuerySet.__iter__` | Intercepts `M3UAccountProfile` QuerySet evaluation only when inside `_SELECTION_CTX`. |
 | `channels` | `apps.channels.models.Channel.get_stream`, `Stream.get_stream` | Opens `_profile_selection_context` for live TV channels and direct stream/preview lookups (skips `Stream.get_stream` if `preferred_profile_id` is explicitly passed). |
-| `live_proxy` | `apps.proxy.live_proxy.url_utils` (`pick_stream_m3u_profile_id`, `get_stream_info_for_switch`, `get_alternate_streams`) | Opens `_profile_selection_context` for live proxy profile picking, stream switching, and alternate stream failover. |
-| `vod_proxy` | `apps.proxy.vod_proxy.views._get_m3u_profile` | Selects the least-used profile with capacity for new VOD sessions while preserving sticky HTTP `Range` sessions. |
-| `timeshift` | `apps.timeshift.views._prepare_catchup_stream_attempt` | Walks active profiles in least-used order for XC catch-up streams while preserving the default profile's timezone context. |
+| `live_proxy` | `apps.proxy.live_proxy.url_utils` (`pick_stream_m3u_profile_id`, `get_stream_info_for_switch`, `get_alternate_streams`) + consumer bindings (`input.manager`, `views`, `services.channel_service`) | Opens `_profile_selection_context` for live proxy profile picking, stream switching, and alternate stream failover, rebinding already-imported `from ..url_utils import ...` references and pinning switch lookups to the profile selected by `get_alternate_streams` even under `tie_breaker="random"`. Preserves active reusable preview sessions in `pick_stream_m3u_profile_id`. |
+| `vod_proxy` | `apps.proxy.vod_proxy.views._get_m3u_profile` | Selects the least-used profile with capacity for new VOD sessions while preserving active/allowed sticky HTTP `Range` sessions and retrying remaining sorted candidates on capacity races. |
+| `timeshift` | `apps.timeshift.views._prepare_catchup_stream_attempt` | Walks active profiles in least-used order for XC catch-up streams (`reserve=True` default, early-returning on missing `stream_id`) while preserving the default profile's timezone context. |
 | `m3u_utils` | `apps.m3u.utils.get_allowed_m3u_profiles` | Sorts user-allowed profile lists per M3U account in least-used order. |
 
-`Plugin.stop(context)` restores every saved original callable (`_trimarr_orig_*`) and clears `ACTIVE_PLUGIN`.
+`Plugin.stop(context)` restores only attributes still bearing `_is_trimarr_patched` (avoiding clobbering hooks chained on top), reads `log_level` from `context["settings"]` / `_cached_settings` (zero DB queries inside Dispatcharr's locked disable/delete transaction), and clears `ACTIVE_PLUGIN`.
 
 ---
 
@@ -52,15 +52,14 @@ Trimarr replaces that linear walk order with **least-connections selection** acr
 
 ## 4. Load Accounting, `ServerGroup` Pools & Tie-Breakers
 
-### Effective Load Calculation (`_read_profile_pool_counts`)
+### Effective Load Calculation (`_read_profile_pool_counts`) & Snapshotting
 When Redis (`core.utils.RedisClient.get_client()`) is available:
-1. Trimarr imports `apps.m3u.connection_pool` and reads:
-   - Per-profile counter (`profile_connections:{id}`) via `get_profile_connection_count(...)`.
-   - Shared `ServerGroup` credential counter (`server_group_connections:{group_id}:{fingerprint}`) via `get_credential_connection_count(...)`.
-   - Pool capacity via `pool_has_capacity_for_profile(...)`.
+1. Trimarr imports `apps.m3u.connection_pool` and reads each profile's counts **once per selection** into a `load_snapshot` dict (passing both `_config` and `_load_snapshot` into sorting and logging to avoid duplicate DB queries, Redis round-trips, TOCTOU log drift, and repeated `ServerGroup` credential-transform log spam):
+   - Per-profile counter (`profile_connections:{id}`).
+   - Shared `ServerGroup` credential counter (`server_group_connections:{group_id}:{fingerprint}`) computed once via `_credential_counter_key(...)` when available (falling back to the public helpers otherwise).
 2. **Effective load** is `max(prof_count, cred_count)`, preventing multiple logical profiles backed by the same `ServerGroup` credential from undercounting shared provider usage.
-3. Profiles with `max_streams == 0` are treated as unlimited capacity (`has_capacity = True`).
-4. **Redis Unavailable Fallback:** Logs a `[Trimarr]` warning and falls back cleanly to Dispatcharr's default profile order.
+3. Profiles with `max_streams == 0` are treated as unlimited capacity (`has_capacity = True`). Note: Dispatcharr does not increment `profile_connections:{id}` for Redirect-mode streams or `max_streams=0` profiles, so `tie_breaker="random"` is required to distribute those connections evenly.
+4. **Redis Unavailable / Error Fallback:** Guards Redis reads inside `QuerySet.__iter__` and `_reorder_profiles_for_default_walk`; logs a `[Trimarr]` warning and falls back cleanly to Dispatcharr's default linear profile order without crashing stream selection.
 
 ### Sort Order (`sort_profiles_least_used`)
 1. Profiles with available capacity (`has_capacity == True`) always sort before full profiles.
@@ -74,9 +73,9 @@ When Redis (`core.utils.RedisClient.get_client()`) is available:
 
 ## 5. Compatibility & Operational Invariants
 
-- **VOD HTTP `Range` Session Stickiness:** Before choosing a profile in `_hook_vod_proxy_views`, Trimarr inspects Redis hash `vod_persistent_connection:{session_id}`. If `m3u_profile_id` is already sticky for that session, Trimarr delegates straight to the original `_get_m3u_profile` so mid-playback seeks reuse the existing upstream slot/connection. Explicit `profile_id` overrides and `restrict_to_profile_ids` allowlists are also honored.
-- **Timeshift / Catch-Up Timezone Preservation:** `_hook_timeshift_views` applies only when `profile is None` and `m3u_account.account_type == "XC"`, verifies an active `default_profile` exists (which Dispatcharr uses for `server_info` timezone metadata), and invokes `orig_prepare(..., profile=candidate)` across least-used candidates until one succeeds or all report capacity blocks.
-- **Zero-Restart Live Config Across uWSGI Workers:** `get_setting()` queries Dispatcharr's persisted `PluginConfig` model first (matching `_dispatcharr_plugin_<key>`, `plugins.<key>`, folder key, `key__iexact="trimarr"`, or `name__iexact="trimarr"`) with `_cached_settings` and `DEFAULT_SETTINGS` fallbacks, so UI changes apply immediately across workers without container restarts.
+- **VOD HTTP `Range` Session Stickiness & Race Safety:** Before choosing a profile in `_hook_vod_proxy_views`, Trimarr loads the active allowed `candidates` and inspects Redis hash `vod_persistent_connection:{session_id}`. If `m3u_profile_id` is sticky and still present in `candidates`, Trimarr delegates straight to the original `_get_m3u_profile` so mid-playback seeks reuse the existing upstream slot/connection; stale/disallowed sticky IDs fall through to least-used selection. When calling `orig_get_m3u_profile` for a candidate, Trimarr passes `restrict_to_profile_ids=[candidate.id]` so a capacity race returns `None` and advances to the next least-used candidate instead of falling back linearly to `default_profile`. Explicit `profile_id` overrides and `restrict_to_profile_ids` allowlists are honored.
+- **Timeshift / Catch-Up Timezone Preservation:** `_hook_timeshift_views` applies only when `profile is None` and `m3u_account.account_type == "XC"`, preserves Dispatcharr's `reserve=True` default, early-returns on missing `stream_id` (avoiding false capacity-exhausted logs), verifies an active `default_profile` exists (which Dispatcharr uses for `server_info` timezone metadata), and invokes `orig_prepare(..., profile=candidate)` across least-used candidates until one succeeds or all report capacity blocks.
+- **Zero-Restart Live Config & Fail-Closed Deletion Across uWSGI Workers:** `_lookup_plugin_config()` queries Dispatcharr's persisted `PluginConfig` model (matching `_dispatcharr_plugin_<key>`, `plugins.<key>`, folder key, `key__iexact="trimarr"`, or `name__iexact="trimarr"`) with `_cached_settings` and `DEFAULT_SETTINGS` fallbacks when `PluginConfig` is unavailable. When `PluginConfig` is queryable and returns no row (deleted in another uWSGI worker), `is_enabled()` fails closed (`False`) instead of continuing to intercept streams.
 - **Logging & UI Actions:**
   - `log_level`: `standard` logs actual profile overrides, lifecycle events, and warnings (`INFO`); `verbose` logs every evaluation, single-profile passthrough, and sticky session preservation (`INFO`); `errors` suppresses non-warning logs to `DEBUG`.
-  - `run()` exposes `status_check` (reports `enabled`, settings, and per-hook active flags) and `inspect_profiles` (snapshots live Redis load and next-selected profile across all active `M3UAccount` rows).
+  - `run()` executes on Dispatcharr's **Celery worker** process (not uWSGI stream workers). `status_check` checks all hooked symbols (including `Stream.get_stream` and loaded `live_proxy` consumer bindings), sets `is_hooked = all(...)`, and reports `"status": "partial"` if any hook target is unattached. `inspect_profiles` snapshots live Redis load across active `M3UAccount` rows (warning with `"status": "partial"` when Redis is unavailable and marking accounts without an active default profile).
