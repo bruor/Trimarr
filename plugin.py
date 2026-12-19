@@ -160,6 +160,7 @@ def _reorder_profiles_for_default_walk(
     *,
     _config=_UNSET,
     _db_available=None,
+    _preferred_profile_id=_UNSET,
 ) -> list:
     """
     Reorders an iterable of M3UAccountProfile instances for Dispatcharr callers that execute:
@@ -194,7 +195,11 @@ def _reorder_profiles_for_default_walk(
         )
         return items
 
-    preferred_pid = _current_preferred_profile_id()
+    preferred_pid = (
+        _current_preferred_profile_id()
+        if _preferred_profile_id is _UNSET
+        else _preferred_profile_id
+    )
     with _pause_selection_context():
         active_items = [p for p in items if getattr(p, "is_active", True)]
         inactive_items = [p for p in items if not getattr(p, "is_active", True)]
@@ -854,17 +859,19 @@ class Plugin:
                 return orig_iter(qs_self)
 
             selection_source = _current_selection_source()
+            preferred_pid = _current_preferred_profile_id()
             with _pause_selection_context():
-                config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
-                if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
-                    return orig_iter(qs_self)
-
                 # Cache the reordered list on this specific QuerySet instance so two back-to-back
                 # iterations of `m3u_profiles` (finding `default_profile` then `[not is_default]`)
-                # always see the exact same order, even when `tie_breaker="random"` is active.
+                # always see the exact same order, even when `tie_breaker="random"` is active,
+                # without re-querying PluginConfig on the second pass.
                 cached = getattr(qs_self, "_trimarr_reordered_cache", None)
                 if cached is not None:
                     return iter(cached)
+
+                config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+                if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
+                    return orig_iter(qs_self)
 
                 raw_items = list(orig_iter(qs_self))
                 try:
@@ -873,6 +880,7 @@ class Plugin:
                         source=selection_source,
                         _config=config,
                         _db_available=db_available,
+                        _preferred_profile_id=preferred_pid,
                     )
                 except Exception as exc:
                     ACTIVE_PLUGIN._log_warning(

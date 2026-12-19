@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -24,15 +25,25 @@ jobs:
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Determine release version
+      - name: Verify version parity
         id: version
         run: |
           RELEASE_VER=$(python3 - <<'EOF'
-          import json, re
-          manifest_ver = json.load(open("plugin.json", encoding="utf-8"))["version"].strip()
-          with open("plugin.py", encoding="utf-8") as f:
-              m = re.search(r'^\s*version\s*=\s*"([^"]+)"', f.read(), re.M)
-          py_ver = m.group(1).strip() if m else ""
+          import ast
+          import json
+          from pathlib import Path
+
+          manifest_ver = json.loads(Path("plugin.json").read_text(encoding="utf-8"))["version"].strip()
+          tree = ast.parse(Path("plugin.py").read_text(encoding="utf-8"))
+          py_ver = ""
+          for node in tree.body:
+              if isinstance(node, ast.ClassDef) and node.name == "Plugin":
+                  for stmt in node.body:
+                      if isinstance(stmt, ast.Assign):
+                          for tgt in stmt.targets:
+                              if isinstance(tgt, ast.Name) and tgt.id == "version":
+                                  py_ver = str(ast.literal_eval(stmt.value)).strip()
+
           assert manifest_ver and manifest_ver == py_ver, (
               f"Version mismatch between plugin.json ({manifest_ver}) and plugin.py ({py_ver})"
           )
@@ -42,15 +53,17 @@ jobs:
           TAG="v${RELEASE_VER}"
           echo "version=${RELEASE_VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Tag ${TAG} already exists on origin; bump plugin.json & plugin.py version to publish a new release."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              echo "Tag ${TAG} already exists on origin; bump plugin.json & plugin.py version to publish a new release."
+            else
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Package Trimarr zip
-        if: steps.version.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request' && steps.version.outputs.exists != 'true'
         run: |
           mkdir -p build/trimarr
           cp plugin.json plugin.py README.md build/trimarr/
@@ -59,7 +72,7 @@ jobs:
           sha256sum trimarr.zip > trimarr.zip.sha256
 
       - name: Publish GitHub Release
-        if: steps.version.outputs.exists != 'true' || github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request' && steps.version.outputs.exists != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}

@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import sys
@@ -11,8 +12,13 @@ class FakeRedis:
     def __init__(self):
         self.store = {}
         self.hashes = {}
+        self.get_calls = []
+        self.get_error = None
 
     def get(self, key):
+        self.get_calls.append(key)
+        if self.get_error is not None:
+            raise self.get_error
         return self.store.get(key)
 
     def set(self, key, val):
@@ -92,7 +98,44 @@ class FakeProfileQuerySet:
 
 
 class TestTrimarrPlugin(unittest.TestCase):
+    _MANAGED_MODULES = (
+        "core",
+        "core.utils",
+        "django",
+        "django.db",
+        "django.db.models",
+        "django.db.models.query",
+        "apps",
+        "apps.m3u",
+        "apps.m3u.connection_pool",
+        "apps.m3u.utils",
+        "apps.m3u.models",
+        "apps.channels",
+        "apps.channels.models",
+        "apps.proxy",
+        "apps.proxy.live_proxy",
+        "apps.proxy.live_proxy.url_utils",
+        "apps.proxy.live_proxy.input",
+        "apps.proxy.live_proxy.input.manager",
+        "apps.proxy.live_proxy.views",
+        "apps.proxy.live_proxy.services",
+        "apps.proxy.live_proxy.services.channel_service",
+        "apps.proxy.vod_proxy",
+        "apps.proxy.vod_proxy.views",
+        "apps.timeshift",
+        "apps.timeshift.views",
+        "apps.plugins",
+        "apps.plugins.models",
+        "plugin",
+    )
+
     def setUp(self):
+        self._saved_modules = {
+            name: sys.modules.get(name) for name in self._MANAGED_MODULES
+        }
+        self._saved_module_present = {
+            name: name in sys.modules for name in self._MANAGED_MODULES
+        }
         self.fake_redis = FakeRedis()
         self.cred_counts = {}
 
@@ -238,7 +281,7 @@ class TestTrimarrPlugin(unittest.TestCase):
                 self.id = 55
                 self.m3u_account = account
 
-            def get_stream(self, preferred_profile_id=None):
+            def get_stream(self, requester=None, preferred_profile_id=None):
                 if preferred_profile_id is not None:
                     prof = self.m3u_account.profiles.filter(
                         id=preferred_profile_id, is_active=True
@@ -248,7 +291,11 @@ class TestTrimarrPlugin(unittest.TestCase):
                     reserved, _, _ = mock_channels_models.reserve_profile_slot(
                         prof, self.m3u_account._redis
                     )
-                    return (self.id, prof.id, None, True) if reserved else (None, None, "Full", False)
+                    return (
+                        (self.id, prof.id, None, True)
+                        if reserved
+                        else (None, None, "Full", False)
+                    )
 
                 m3u_profiles = self.m3u_account.profiles.all()
                 default_profile = next(
@@ -352,9 +399,15 @@ class TestTrimarrPlugin(unittest.TestCase):
         mock_ts_views.reserve_profile_slot = mock_conn_pool.reserve_profile_slot
 
         def _prepare_catchup_stream_attempt(
-            catchup_stream, *, timestamp, redis_client, reserve, profile=None
+            catchup_stream, *, timestamp, redis_client, reserve=True, profile=None
         ):
             m3u_account = catchup_stream.m3u_account
+            if m3u_account is None or m3u_account.account_type != "XC":
+                return None, False
+            if (getattr(catchup_stream, "custom_properties", None) or {}).get(
+                "stream_id"
+            ) is None:
+                return None, False
             m3u_profiles = list(m3u_account.profiles.filter(is_active=True))
             default_profile = next((p for p in m3u_profiles if p.is_default), None)
             if default_profile is None and profile is None:
@@ -413,7 +466,11 @@ class TestTrimarrPlugin(unittest.TestCase):
     def tearDown(self):
         if hasattr(self, "plugin") and self.plugin:
             self.plugin.stop(context={"reason": "tearDown"})
-        sys.modules.pop("apps.plugins.models", None)
+        for name in self._MANAGED_MODULES:
+            if self._saved_module_present.get(name):
+                sys.modules[name] = self._saved_modules[name]
+            else:
+                sys.modules.pop(name, None)
 
     def test_live_channel_least_connections_balancing(self):
         """
@@ -511,7 +568,9 @@ class TestTrimarrPlugin(unittest.TestCase):
         self.fake_redis.set("profile_connections:102", 0)
         self.fake_redis.set("profile_connections:103", 1)
 
-        catchup_stream = SimpleNamespace(m3u_account=self.account)
+        catchup_stream = SimpleNamespace(
+            m3u_account=self.account, custom_properties={"stream_id": 12345}
+        )
         target, blocked = ts_views._prepare_catchup_stream_attempt(
             catchup_stream,
             timestamp=1700000000,
@@ -559,19 +618,40 @@ class TestTrimarrPlugin(unittest.TestCase):
     def test_disabling_plugin_or_stopping_restores_linear_failover(self):
         """
         Verify toggling enabled=False or calling stop() immediately reverts Dispatcharr
-        to its default linear failover (cred1 until full 3/3, then cred2).
+        to its default linear failover (cred1 until full 3/3, then cred2), and reload works.
         """
-        self.plugin._cached_settings["enabled"] = False
-
         Channel = sys.modules["apps.channels.models"].Channel
         chan = Channel(self.account)
 
-        # With Trimarr disabled, cred1 (max_streams=3) takes all first 3 connections
+        # 1. Disable via setting
+        self.plugin._cached_settings["enabled"] = False
         _, p1, _, _ = chan.get_stream()
         _, p2, _, _ = chan.get_stream()
         _, p3, _, _ = chan.get_stream()
         _, p4, _, _ = chan.get_stream()
         self.assertEqual([p1, p2, p3, p4], [101, 101, 101, 102])
+
+        # 2. Re-enable, then stop() explicitly -> every hook is restored
+        self.plugin._cached_settings["enabled"] = True
+        self.fake_redis.store.clear()
+        self.plugin.stop(context={"reason": "test_stop", "settings": {"log_level": "errors"}})
+        self.assertFalse(any(self.plugin._get_hook_states().values()))
+        self.assertIsNone(self.plugin_mod.ACTIVE_PLUGIN)
+
+        _, s1, _, _ = chan.get_stream()
+        _, s2, _, _ = chan.get_stream()
+        _, s3, _, _ = chan.get_stream()
+        _, s4, _, _ = chan.get_stream()
+        self.assertEqual([s1, s2, s3, s4], [101, 101, 101, 102])
+
+        # 3. Reload idempotency: Plugin() -> stop() -> Plugin()
+        self.fake_redis.store.clear()
+        self.plugin = self.plugin_mod.Plugin()
+        self.assertTrue(all(self.plugin._get_hook_states().values()))
+        _, r1, _, _ = chan.get_stream()
+        _, r2, _, _ = chan.get_stream()
+        _, r3, _, _ = chan.get_stream()
+        self.assertEqual([r1, r2, r3], [101, 102, 103])
 
     def test_ui_actions_status_and_inspect(self):
         """Verify status_check and inspect_profiles UI actions return accurate diagnostics."""
@@ -778,6 +858,369 @@ class TestTrimarrPlugin(unittest.TestCase):
                 sys.modules.pop(pkg_name, None)
                 if hasattr(sys, "_trimarr_race_started"):
                     delattr(sys, "_trimarr_race_started")
+
+    def test_stream_get_stream_positional_requester_and_preferred_profile(self):
+        """Verify Stream.get_stream accepts positional requester and honors preferred_profile_id."""
+        Stream = sys.modules["apps.channels.models"].Stream
+        stream = Stream(self.account)
+        user = SimpleNamespace(id=7, username="alice")
+
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 1)
+
+        # Positional requester must NOT be mistaken for preferred_profile_id
+        _, selected_id, err, ok = stream.get_stream(user)
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(selected_id, 102)
+
+        # Explicit preferred_profile_id bypasses least-connections balancing
+        _, pinned_id, err2, ok2 = stream.get_stream(user, 101)
+        self.assertTrue(ok2)
+        self.assertIsNone(err2)
+        self.assertEqual(pinned_id, 101)
+
+    def test_live_proxy_consumer_bindings_and_failover_random_pinning(self):
+        """
+        Verify pre-imported consumer bindings (`from ..url_utils import ...`) are patched,
+        `random` tie-breaker pins get_stream_info_for_switch to get_alternate_streams's profile,
+        and stop() restores only Trimarr wrappers without clobbering third-party hooks.
+        """
+        self.plugin.stop(context={"reason": "reset"})
+        url_utils = sys.modules["apps.proxy.live_proxy.url_utils"]
+
+        def fake_get_alternate_streams(
+            channel_id, current_stream_id=None, allowed_m3u_profiles=None, current_stream_info=None
+        ):
+            m3u_profiles = self.account.profiles.filter(is_active=True)
+            default_profile = next((p for p in m3u_profiles if p.is_default), None)
+            profiles = [default_profile] + [p for p in m3u_profiles if not p.is_default]
+            return [{"stream_id": 77, "profile_id": profiles[0].id}]
+
+        def fake_get_stream_info_for_switch(
+            channel_id, target_stream_id=None, target_profile_id=None
+        ):
+            m3u_profiles = self.account.profiles.filter(is_active=True)
+            default_profile = next((p for p in m3u_profiles if p.is_default), None)
+            profiles = [default_profile] + [p for p in m3u_profiles if not p.is_default]
+            return {
+                "stream_id": target_stream_id,
+                "m3u_profile_id": profiles[0].id,
+            }
+
+        url_utils.get_alternate_streams = fake_get_alternate_streams
+        url_utils.get_stream_info_for_switch = fake_get_stream_info_for_switch
+        for attr in (
+            "_trimarr_orig_get_alternate_streams",
+            "_trimarr_orig_get_stream_info_for_switch",
+        ):
+            if hasattr(url_utils, attr):
+                delattr(url_utils, attr)
+
+        mgr_mod = types.ModuleType("apps.proxy.live_proxy.input.manager")
+        mgr_mod.get_alternate_streams = fake_get_alternate_streams
+        mgr_mod.get_stream_info_for_switch = fake_get_stream_info_for_switch
+        views_mod = types.ModuleType("apps.proxy.live_proxy.views")
+        views_mod.get_stream_info_for_switch = fake_get_stream_info_for_switch
+        views_mod.pick_stream_m3u_profile_id = url_utils.pick_stream_m3u_profile_id
+        svc_mod = types.ModuleType("apps.proxy.live_proxy.services.channel_service")
+        svc_mod.get_stream_info_for_switch = fake_get_stream_info_for_switch
+
+        sys.modules["apps.proxy.live_proxy.input"] = types.ModuleType("apps.proxy.live_proxy.input")
+        sys.modules["apps.proxy.live_proxy.input.manager"] = mgr_mod
+        sys.modules["apps.proxy.live_proxy.views"] = views_mod
+        sys.modules["apps.proxy.live_proxy.services"] = types.ModuleType("apps.proxy.live_proxy.services")
+        sys.modules["apps.proxy.live_proxy.services.channel_service"] = svc_mod
+
+        self.plugin = self.plugin_mod.Plugin()
+        self.assertTrue(getattr(mgr_mod.get_alternate_streams, "_is_trimarr_patched", False))
+        self.assertTrue(getattr(mgr_mod.get_stream_info_for_switch, "_is_trimarr_patched", False))
+        self.assertTrue(getattr(views_mod.get_stream_info_for_switch, "_is_trimarr_patched", False))
+        self.assertTrue(getattr(svc_mod.get_stream_info_for_switch, "_is_trimarr_patched", False))
+
+        # Under random tie-breaker, switch lookup must reuse the profile chosen by get_alternate_streams
+        self.plugin._cached_settings["tie_breaker"] = "random"
+        for _ in range(25):
+            alts = mgr_mod.get_alternate_streams("chan-uuid-1", 10)
+            info = mgr_mod.get_stream_info_for_switch("chan-uuid-1", alts[0]["stream_id"])
+            self.assertEqual(info["m3u_profile_id"], alts[0]["profile_id"])
+
+        # A third-party hook chained on top must NOT be clobbered by stop()
+        third_party_wrapper = lambda *a, **kw: "third_party"
+        svc_mod.get_stream_info_for_switch = third_party_wrapper
+        self.plugin.stop(context={"reason": "test_non_clobber"})
+        self.assertIs(mgr_mod.get_alternate_streams, fake_get_alternate_streams)
+        self.assertIs(mgr_mod.get_stream_info_for_switch, fake_get_stream_info_for_switch)
+        self.assertIs(svc_mod.get_stream_info_for_switch, third_party_wrapper)
+
+    def test_pick_stream_m3u_profile_id_reuses_active_preview_before_idle_profile(self):
+        """Verify active reusable preview on a busier profile is joined instead of spawning a new preview."""
+        url_utils = sys.modules["apps.proxy.live_proxy.url_utils"]
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 0)
+        self.fake_redis.set("stream_profile:55:p101", "101")
+
+        stream = SimpleNamespace(
+            id=55,
+            m3u_account=self.account,
+            _scoped_preview_assignment_is_reusable=lambda rc, pid: pid == 101,
+        )
+        picked = url_utils.pick_stream_m3u_profile_id(stream)
+        self.assertEqual(picked, 101)
+
+    def test_deleted_plugin_config_fails_closed(self):
+        """When PluginConfig is queryable and returns None (deleted in another worker), fail closed."""
+        class FakePluginConfigModel:
+            pass
+
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_plugin_config_cls.objects.filter.side_effect = (
+            lambda **kw: FakeProfileQuerySet([], model=FakePluginConfigModel)
+        )
+        mock_models.PluginConfig = mock_plugin_config_cls
+        sys.modules["apps.plugins.models"] = mock_models
+
+        self.assertFalse(self.plugin.is_enabled())
+
+        # Channel.get_stream must revert to linear failover when PluginConfig row is absent
+        Channel = sys.modules["apps.channels.models"].Channel
+        chan = Channel(self.account)
+        _, p1, _, _ = chan.get_stream()
+        _, p2, _, _ = chan.get_stream()
+        self.assertEqual([p1, p2], [101, 101])
+
+    def test_redis_exception_in_queryset_iter_falls_back_gracefully(self):
+        """Transient Redis ConnectionError/TimeoutError inside QuerySet.__iter__ must not crash stream selection."""
+        Channel = sys.modules["apps.channels.models"].Channel
+        chan = Channel(self.account)
+
+        # Simulate Redis raising on get while reserve_profile_slot still runs normally
+        self.fake_redis.get_error = ConnectionError("redis down")
+        with self.assertLogs(self.plugin_mod.logger, level="WARNING") as cm:
+            _, p1, err, ok = chan.get_stream()
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertEqual(p1, 101)
+        self.assertTrue(any("Redis read error" in line for line in cm.output))
+
+    def test_single_snapshot_redis_and_plugin_config_reads(self):
+        """Verify real ServerGroup pool-helper path reads each profile/cred key once with zero extra logging reads."""
+        class FakePluginConfigModel:
+            pass
+
+        mock_config = MagicMock()
+        mock_config.enabled = True
+        mock_config.settings = {
+            "enabled": True,
+            "tie_breaker": "default_first",
+            "log_level": "standard",
+        }
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+        mock_plugin_config_cls.objects.filter.side_effect = (
+            lambda **kw: FakeProfileQuerySet([mock_config], model=FakePluginConfigModel)
+        )
+        mock_models.PluginConfig = mock_plugin_config_cls
+        sys.modules["apps.plugins.models"] = mock_models
+
+        conn_pool = sys.modules["apps.m3u.connection_pool"]
+        fp_calls = []
+        conn_pool.get_enforced_server_group_for_profile = lambda prof: SimpleNamespace(id=9)
+
+        def fake_cred_key(prof, group):
+            fp_calls.append(prof.id)
+            return f"server_group_connections:{group.id}:fp_{prof.id}"
+
+        conn_pool._credential_counter_key = fake_cred_key
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 1)
+        self.fake_redis.set("server_group_connections:9:fp_101", 2)
+        self.fake_redis.set("server_group_connections:9:fp_102", 0)
+        self.fake_redis.set("server_group_connections:9:fp_103", 1)
+        self.fake_redis.get_calls.clear()
+
+        Channel = sys.modules["apps.channels.models"].Channel
+        chan = Channel(self.account)
+        with self.assertLogs(self.plugin_mod.logger, level="INFO") as cm:
+            _, selected_id, _, _ = chan.get_stream()
+
+        self.assertEqual(selected_id, 102)
+        self.assertTrue(any("OVERRIDE default" in line for line in cm.output))
+        # Exactly 1 fingerprint call per profile, 1 profile + 1 cred Redis get per profile
+        self.assertEqual(sorted(fp_calls), [101, 102, 103])
+        self.assertEqual(len(self.fake_redis.get_calls), 6)
+        # Only 2 PluginConfig queries: entry hook is_enabled() + patched_iter snapshot
+        self.assertEqual(mock_plugin_config_cls.objects.filter.call_count, 2)
+
+    def test_timeshift_default_reserve_and_missing_stream_id(self):
+        """Verify omitted reserve defaults to True and missing stream_id does not log false capacity exhaustion."""
+        ts_views = sys.modules["apps.timeshift.views"]
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 1)
+
+        # Omitted reserve defaults to True and reserves a slot on least-used profile (102)
+        stream_ok = SimpleNamespace(m3u_account=self.account, custom_properties={"stream_id": 42})
+        target, blocked = ts_views._prepare_catchup_stream_attempt(
+            stream_ok, timestamp=1700000000, redis_client=self.fake_redis
+        )
+        self.assertFalse(blocked)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.profile.id, 102)
+        self.assertEqual(self.fake_redis.get("profile_connections:102"), "1")
+
+        # Missing stream_id returns (None, False) with zero "all profiles at capacity" noise
+        stream_missing = SimpleNamespace(m3u_account=self.account, custom_properties={})
+        self.plugin._cached_settings["log_level"] = "verbose"
+        with self.assertNoLogs(self.plugin_mod.logger, level="INFO"):
+            target2, blocked2 = ts_views._prepare_catchup_stream_attempt(
+                stream_missing, timestamp=1700000000, redis_client=self.fake_redis
+            )
+        self.assertIsNone(target2)
+        self.assertFalse(blocked2)
+
+    def test_vod_stale_sticky_and_capacity_race_advances_to_next_candidate(self):
+        """
+        Verify stale/inactive sticky VOD sessions reselect least-used, and a candidate
+        filling up between snapshot and orig_get_m3u_profile advances to the next candidate
+        instead of falling back to default_profile.
+        """
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 1)
+
+        # 1. Stale sticky session pointing to deleted/inactive profile 999 -> picks 102
+        self.fake_redis.hset("vod_persistent_connection:stale-sess", "m3u_profile_id", "999")
+        prof, _ = vod_views._get_m3u_profile(self.account, None, session_id="stale-sess")
+        self.assertEqual(prof.id, 102)
+
+        # 2. Capacity race: 102 fills right before orig_get_m3u_profile checks it -> must pick 103 (NOT 101)
+        self.plugin.stop(context={"reason": "reset"})
+        orig_vod = vod_views._trimarr_orig_get_m3u_profile
+        race_fired = {"done": False}
+
+        def racing_orig(m3u_account, profile_id, session_id=None, restrict_to_profile_ids=None):
+            if profile_id == 102 and not race_fired["done"]:
+                race_fired["done"] = True
+                self.fake_redis.set("profile_connections:102", 3)
+            return orig_vod(
+                m3u_account,
+                profile_id,
+                session_id=session_id,
+                restrict_to_profile_ids=restrict_to_profile_ids,
+            )
+
+        vod_views._get_m3u_profile = racing_orig
+        delattr(vod_views, "_trimarr_orig_get_m3u_profile")
+        self.plugin = self.plugin_mod.Plugin()
+
+        prof2, _ = vod_views._get_m3u_profile(self.account, None, session_id="race-sess")
+        self.assertTrue(race_fired["done"])
+        self.assertEqual(prof2.id, 103)
+
+    def test_status_check_partial_hooks_and_inspect_profiles_edge_cases(self):
+        """Verify partial hook reporting, Redis-down warning, and missing default handling in actions."""
+        # Break one hook target -> status_check must report partial and is_hooked=False
+        channels_mod = sys.modules["apps.channels.models"]
+        orig_stream_gs = channels_mod.Stream.get_stream
+        channels_mod.Stream.get_stream = lambda self, requester=None, preferred_profile_id=None: None
+        try:
+            res = self.plugin.run("status_check", {}, {})
+            self.assertEqual(res["status"], "partial")
+            self.assertFalse(res["is_hooked"])
+            self.assertFalse(res["hook_states"]["channels"])
+            self.assertIn("Celery worker", res["message"])
+        finally:
+            channels_mod.Stream.get_stream = orig_stream_gs
+
+        # inspect_profiles with no active default profile -> next_profile_id is None
+        self.prof1.is_default = False
+        inspect_no_def = self.plugin.run("inspect_profiles", {}, {})
+        self.assertEqual(inspect_no_def["status"], "ok")
+        self.assertFalse(inspect_no_def["accounts"][0]["has_active_default"])
+        self.assertIsNone(inspect_no_def["accounts"][0]["next_profile_id"])
+        self.assertIn("no active default profile", inspect_no_def["message"])
+
+        # inspect_profiles with Redis unavailable -> partial status + warning
+        self.prof1.is_default = True
+        sys.modules["core.utils"].RedisClient.get_client.return_value = None
+        inspect_no_redis = self.plugin.run("inspect_profiles", {}, {})
+        self.assertEqual(inspect_no_redis["status"], "partial")
+        self.assertFalse(inspect_no_redis["redis_available"])
+        self.assertIn("Redis unavailable", inspect_no_redis["message"])
+
+    def test_dispatcharr_signature_contract_parity(self):
+        """Verify Trimarr hook expectations match Dispatcharr source signatures via AST when sibling repo exists."""
+        dispatcharr_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "Dispatcharr")
+        )
+        if not os.path.isdir(dispatcharr_root):
+            self.skipTest("Sibling ../Dispatcharr checkout not present")
+
+        def find_signature(rel_path, func_name, class_name=None):
+            full_path = os.path.join(dispatcharr_root, rel_path)
+            with open(full_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=full_path)
+            nodes = tree.body
+            if class_name:
+                cls = next(
+                    (n for n in nodes if isinstance(n, ast.ClassDef) and n.name == class_name),
+                    None,
+                )
+                self.assertIsNotNone(cls, f"Class {class_name} not found in {rel_path}")
+                nodes = cls.body
+            fn = next(
+                (n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == func_name),
+                None,
+            )
+            self.assertIsNotNone(fn, f"Function {func_name} not found in {rel_path}")
+            pos_args = [a.arg for a in fn.args.args]
+            kwonly_args = [a.arg for a in fn.args.kwonlyargs]
+            kwonly_defaults = {
+                a.arg: (ast.literal_eval(d) if d is not None else None)
+                for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults)
+                if d is not None
+            }
+            return pos_args, kwonly_args, kwonly_defaults
+
+        pos, kwonly, kwdef = find_signature("apps/channels/models.py", "get_stream", "Channel")
+        self.assertEqual(pos, ["self", "requester", "allowed_m3u_profiles"])
+        self.assertEqual(kwonly, [])
+
+        pos, kwonly, _ = find_signature("apps/channels/models.py", "get_stream", "Stream")
+        self.assertEqual(pos, ["self", "requester", "preferred_profile_id"])
+        self.assertEqual(kwonly, [])
+
+        pos, kwonly, _ = find_signature("apps/proxy/live_proxy/url_utils.py", "pick_stream_m3u_profile_id")
+        self.assertEqual(pos, ["stream", "allowed_m3u_profiles"])
+
+        pos, kwonly, _ = find_signature("apps/proxy/live_proxy/url_utils.py", "get_stream_info_for_switch")
+        self.assertEqual(pos, ["channel_id", "target_stream_id", "target_profile_id"])
+
+        pos, kwonly, _ = find_signature("apps/proxy/live_proxy/url_utils.py", "get_alternate_streams")
+        self.assertEqual(
+            pos,
+            ["channel_id", "current_stream_id", "allowed_m3u_profiles", "current_stream_info"],
+        )
+
+        pos, kwonly, _ = find_signature("apps/proxy/vod_proxy/views.py", "_get_m3u_profile")
+        self.assertEqual(
+            pos,
+            ["m3u_account", "profile_id", "session_id", "restrict_to_profile_ids"],
+        )
+
+        pos, kwonly, kwdef = find_signature("apps/timeshift/views.py", "_prepare_catchup_stream_attempt")
+        self.assertEqual(pos, ["catchup_stream"])
+        self.assertEqual(kwonly, ["timestamp", "redis_client", "reserve", "profile"])
+        self.assertEqual(kwdef.get("reserve"), True)
+
+        pos, kwonly, _ = find_signature("apps/m3u/utils.py", "get_allowed_m3u_profiles")
+        self.assertEqual(pos, ["user"])
 
 
 if __name__ == "__main__":
