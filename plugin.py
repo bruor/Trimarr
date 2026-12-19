@@ -27,6 +27,11 @@ DEFAULT_SETTINGS = {
 
 VALID_LOG_LEVELS = {"standard", "verbose", "errors"}
 
+
+class _RedisReadError(Exception):
+    """Raised when reading profile/pool counters from Redis fails."""
+
+
 # Direct `from ..url_utils import ...` bindings in Dispatcharr consumer modules
 _LIVE_PROXY_CONSUMER_BINDINGS = (
     (
@@ -206,22 +211,31 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
             )
             return items
 
-        sorted_active = ACTIVE_PLUGIN.sort_profiles_least_used(active_items, redis_client)
-        if preferred_pid is not None:
-            for idx, prof in enumerate(sorted_active):
-                if getattr(prof, "id", None) == preferred_pid:
-                    _eff, has_cap = ACTIVE_PLUGIN.get_profile_load_info(prof, redis_client)
-                    if has_cap:
-                        if idx > 0:
-                            sorted_active.insert(0, sorted_active.pop(idx))
-                    break
-        ACTIVE_PLUGIN._log_selection_decision(
-            source=source,
-            candidates_before=active_items,
-            sorted_active=sorted_active,
-            chosen_profile=sorted_active[0],
-            redis_client=redis_client,
-        )
+        try:
+            sorted_active = ACTIVE_PLUGIN.sort_profiles_least_used(active_items, redis_client)
+            if preferred_pid is not None:
+                for idx, prof in enumerate(sorted_active):
+                    if getattr(prof, "id", None) == preferred_pid:
+                        _eff, has_cap = ACTIVE_PLUGIN.get_profile_load_info(prof, redis_client)
+                        if has_cap:
+                            if idx > 0:
+                                sorted_active.insert(0, sorted_active.pop(idx))
+                        break
+            ACTIVE_PLUGIN._log_selection_decision(
+                source=source,
+                candidates_before=active_items,
+                sorted_active=sorted_active,
+                chosen_profile=sorted_active[0],
+                redis_client=redis_client,
+            )
+        except Exception as exc:
+            ACTIVE_PLUGIN._log_warning(
+                "[%s] %s: Redis read error (%s), falling back to default linear order.",
+                source,
+                ACTIVE_PLUGIN._describe_account(None, items),
+                exc,
+            )
+            return items
 
         result = []
         for idx, prof in enumerate(sorted_active):
@@ -374,41 +388,51 @@ class Plugin:
         except Exception:
             return None
 
-    def _get_plugin_config(self):
+    def _lookup_plugin_config(self) -> Tuple[Optional[object], bool]:
         """
         Look up the persisted PluginConfig row from Dispatcharr's database.
-        Matches by module key (if loaded as `_dispatcharr_plugin_<key>.plugin` or `plugins.<key>`),
-        `key='trimarr'`, or `name='Trimarr'`.
+        Returns `(config, db_available)`:
+          - `(config, True)` when `apps.plugins.models.PluginConfig` was queried cleanly
+            (`config` may be `None` if the plugin row was deleted in another worker).
+          - `(None, False)` when the Django model is unavailable or the query failed
+            (e.g., standalone test harness without `apps.plugins.models`).
         Always pauses `_SELECTION_CTX` so querying PluginConfig never triggers `patched_iter`.
         """
         with _pause_selection_context():
             try:
                 from apps.plugins.models import PluginConfig
+            except ImportError:
+                return None, False
 
+            try:
                 if __name__.startswith("_dispatcharr_plugin_"):
                     runtime_key = __name__[len("_dispatcharr_plugin_") :].split(".", 1)[0]
                     config = PluginConfig.objects.filter(key=runtime_key).first()
                     if config is not None:
-                        return config
+                        return config, True
 
                 if __name__.startswith("plugins."):
                     runtime_key = __name__.split(".", 1)[1]
                     config = PluginConfig.objects.filter(key=runtime_key).first()
                     if config is not None:
-                        return config
+                        return config, True
 
                 if getattr(self, "_folder_key", ""):
                     config = PluginConfig.objects.filter(key=self._folder_key).first()
                     if config is not None:
-                        return config
+                        return config, True
 
                 config = PluginConfig.objects.filter(key__iexact="trimarr").first()
                 if config is not None:
-                    return config
+                    return config, True
 
-                return PluginConfig.objects.filter(name__iexact="trimarr").first()
+                return PluginConfig.objects.filter(name__iexact="trimarr").first(), True
             except Exception:
-                return None
+                return None, False
+
+    def _get_plugin_config(self):
+        config, _db_available = self._lookup_plugin_config()
+        return config
 
     def get_setting(self, key: str, default=None, _config=None):
         """
@@ -428,11 +452,19 @@ class Plugin:
 
         return DEFAULT_SETTINGS.get(key, default)
 
-    def is_enabled(self) -> bool:
+    def is_enabled(self, _config=None, _db_available=None) -> bool:
         """
         Returns True if the plugin is active both in Dispatcharr's DB model and in plugin settings.
+        Fails closed when `PluginConfig` is queryable and absent (e.g., deleted in another worker).
         """
-        config = self._get_plugin_config()
+        if _config is None and _db_available is None:
+            config, db_available = self._lookup_plugin_config()
+        else:
+            config = _config
+            db_available = bool(_db_available)
+
+        if db_available and config is None:
+            return False
         if config is not None and not config.enabled:
             return False
 
@@ -507,8 +539,11 @@ class Plugin:
         if conn_pool is not None:
             try:
                 prof_count = int(conn_pool.get_profile_connection_count(profile, redis_client) or 0)
-            except Exception:
-                prof_count = int(redis_client.get(f"profile_connections:{profile.id}") or 0)
+            except Exception as exc:
+                try:
+                    prof_count = int(redis_client.get(f"profile_connections:{profile.id}") or 0)
+                except Exception as redis_exc:
+                    raise _RedisReadError(str(redis_exc)) from exc
 
             try:
                 cred_count = int(conn_pool.get_credential_connection_count(profile, redis_client) or 0)
@@ -523,7 +558,10 @@ class Plugin:
             return prof_count, cred_count, max(prof_count, cred_count), has_cap
 
         # Fallback if connection_pool module is unavailable
-        prof_count = int(redis_client.get(f"profile_connections:{profile.id}") or 0)
+        try:
+            prof_count = int(redis_client.get(f"profile_connections:{profile.id}") or 0)
+        except Exception as exc:
+            raise _RedisReadError(str(exc)) from exc
         has_cap = True if max_streams == 0 else (prof_count < max_streams)
         return prof_count, 0, prof_count, has_cap
 
@@ -714,9 +752,17 @@ class Plugin:
                     return iter(cached)
 
                 raw_items = list(orig_iter(qs_self))
-                reordered = _reorder_profiles_for_default_walk(
-                    raw_items, source=selection_source
-                )
+                try:
+                    reordered = _reorder_profiles_for_default_walk(
+                        raw_items, source=selection_source
+                    )
+                except Exception as exc:
+                    ACTIVE_PLUGIN._log_warning(
+                        "[%s] Error reordering M3U profiles in QuerySet.__iter__, keeping default order: %s",
+                        selection_source,
+                        exc,
+                    )
+                    reordered = raw_items
                 try:
                     qs_self._trimarr_reordered_cache = reordered
                 except Exception:
@@ -1217,16 +1263,26 @@ class Plugin:
         qs_mod = sys.modules.get("django.db.models.query")
         if qs_mod is not None and hasattr(qs_mod, "QuerySet"):
             QuerySet = qs_mod.QuerySet
-            if hasattr(QuerySet, "_trimarr_orig_iter"):
+            if hasattr(QuerySet, "_trimarr_orig_iter") and getattr(
+                getattr(QuerySet, "__iter__", None), "_is_trimarr_patched", False
+            ):
                 QuerySet.__iter__ = QuerySet._trimarr_orig_iter
 
         channels_mod = sys.modules.get("apps.channels.models")
         if channels_mod is not None:
             Channel = getattr(channels_mod, "Channel", None)
-            if Channel is not None and hasattr(Channel, "_trimarr_orig_get_stream"):
+            if (
+                Channel is not None
+                and hasattr(Channel, "_trimarr_orig_get_stream")
+                and getattr(getattr(Channel, "get_stream", None), "_is_trimarr_patched", False)
+            ):
                 Channel.get_stream = Channel._trimarr_orig_get_stream
             Stream = getattr(channels_mod, "Stream", None)
-            if Stream is not None and hasattr(Stream, "_trimarr_orig_get_stream"):
+            if (
+                Stream is not None
+                and hasattr(Stream, "_trimarr_orig_get_stream")
+                and getattr(getattr(Stream, "get_stream", None), "_is_trimarr_patched", False)
+            ):
                 Stream.get_stream = Stream._trimarr_orig_get_stream
 
         url_utils = sys.modules.get("apps.proxy.live_proxy.url_utils")
@@ -1237,7 +1293,9 @@ class Plugin:
                 "get_alternate_streams",
             ):
                 orig_attr = f"_trimarr_orig_{fn_name}"
-                if hasattr(url_utils, orig_attr):
+                if hasattr(url_utils, orig_attr) and getattr(
+                    getattr(url_utils, fn_name, None), "_is_trimarr_patched", False
+                ):
                     setattr(url_utils, fn_name, getattr(url_utils, orig_attr))
 
         for mod_path, fn_names in _LIVE_PROXY_CONSUMER_BINDINGS:
@@ -1252,29 +1310,58 @@ class Plugin:
                     setattr(mod, fn_name, getattr(mod, orig_attr))
 
         vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
-        if vod_views is not None and hasattr(vod_views, "_trimarr_orig_get_m3u_profile"):
+        if (
+            vod_views is not None
+            and hasattr(vod_views, "_trimarr_orig_get_m3u_profile")
+            and getattr(
+                getattr(vod_views, "_get_m3u_profile", None), "_is_trimarr_patched", False
+            )
+        ):
             vod_views._get_m3u_profile = vod_views._trimarr_orig_get_m3u_profile
 
         ts_views = sys.modules.get("apps.timeshift.views")
-        if ts_views is not None and hasattr(
-            ts_views, "_trimarr_orig_prepare_catchup_stream_attempt"
+        if (
+            ts_views is not None
+            and hasattr(ts_views, "_trimarr_orig_prepare_catchup_stream_attempt")
+            and getattr(
+                getattr(ts_views, "_prepare_catchup_stream_attempt", None),
+                "_is_trimarr_patched",
+                False,
+            )
         ):
             ts_views._prepare_catchup_stream_attempt = (
                 ts_views._trimarr_orig_prepare_catchup_stream_attempt
             )
 
         m3u_utils = sys.modules.get("apps.m3u.utils")
-        if m3u_utils is not None and hasattr(
-            m3u_utils, "_trimarr_orig_get_allowed_m3u_profiles"
+        if (
+            m3u_utils is not None
+            and hasattr(m3u_utils, "_trimarr_orig_get_allowed_m3u_profiles")
+            and getattr(
+                getattr(m3u_utils, "get_allowed_m3u_profiles", None),
+                "_is_trimarr_patched",
+                False,
+            )
         ):
             m3u_utils.get_allowed_m3u_profiles = (
                 m3u_utils._trimarr_orig_get_allowed_m3u_profiles
             )
 
+        ctx_settings = context.get("settings") if isinstance(context, dict) else None
+        raw_lvl = (
+            ctx_settings.get("log_level")
+            if isinstance(ctx_settings, dict)
+            else self._cached_settings.get("log_level")
+        )
+        stop_log_level = str(raw_lvl or "standard").strip().lower()
+        if stop_log_level not in VALID_LOG_LEVELS:
+            stop_log_level = "standard"
+
         reason = context.get("reason") if isinstance(context, dict) else None
         self._log_lifecycle(
             "Plugin stopped and original hooks restored (reason=%s).",
             reason or "unspecified",
+            log_level=stop_log_level,
             act_logger=(context or {}).get("logger") if isinstance(context, dict) else None,
         )
 
