@@ -14,6 +14,8 @@ Trimarr is a standalone Python plugin for Dispatcharr that performs least-connec
 - Keep `version` synchronized between `plugin.json` and `Plugin.version` in `plugin.py`.
 - **Manifest-driven releases:** `.github/workflows/release.yml` only creates a new `v<version>` GitHub Release and `trimarr.zip` when `v<version>` does not already exist on `origin`. Always bump `version` (`X.Y.Z`) in both `plugin.json` and `plugin.py` when shipping plugin changes for release.
 - Import Dispatcharr internal modules via `importlib.import_module(...)` (not `sys.modules.get(...)` before importing) to avoid partial-module races during concurrent worker/leader startup.
+- Verify hook targets against `Dispatcharr/apps/`—including both exact method signatures and direct `from ... import` bindings in consumer modules—and fail closed when `PluginConfig` is absent/deleted across workers.
+- Snapshot `PluginConfig` settings and per-profile Redis/pool counts once per selection (passing that snapshot to sorting and logging) to avoid repeated DB/Redis round-trips and credential-transform log spam; keep defensive `try/except` fallbacks around Redis reads inside `QuerySet.__iter__`.
 - Keep all runtime dependencies self-contained (stdlib + Dispatcharr's existing Python environment) for clean `trimarr.zip` packaging.
 - Preserve compatibility with Dispatcharr's `PluginConfig` live settings, `ServerGroup` shared pools, VOD session stickiness, and timeshift timezone behavior.
 

@@ -21,8 +21,13 @@ Follow these rules whenever creating, modifying, testing, or packaging a Dispatc
    - Plugins are distributed as ZIP archives (`build/<slug>/` containing `plugin.json`, `plugin.py`, `README.md`, and optional `logo.png`).
    - Keep runtime dependencies self-contained: use only the Python standard library or packages already bundled by Dispatcharr (such as `requests`, `django`, `redis`, `celery`). Do not rely on `external_dependencies` to auto-install third-party packages.
 
-4. **Lifecycle & Safety:**
-   - Always implement `stop(context)` to cleanly unhook/restore any wrapped Dispatcharr functions and clear module-level references on disable, reload, or delete. Keep `stop()` fast and avoid closing DB connections.
+4. **Lifecycle, Hook Safety & Multi-Worker Realities:**
+   - Always implement `stop(context)` to cleanly unhook/restore wrapped Dispatcharr functions (only overwriting an attribute if it is still your wrapper) and clear module-level references on disable, reload, or delete. Keep `stop()` fast, read settings from `context` rather than hitting the DB inside the locked disable/delete transaction, and avoid closing DB connections.
    - Always import Dispatcharr modules via `importlib.import_module(...)` rather than reading `sys.modules.get(...)` before importing, so Python's per-module import lock waits for any concurrent startup initialization across `PluginManager` / `plugin-leader-election` threads and never returns a partially initialized module.
-   - Read settings dynamically (or refresh from `PluginConfig`) so UI setting updates take effect across worker processes without stale caching.
+   - Check for direct `from module import fn` bindings in Dispatcharr consumer modules (such as `live_proxy/input/manager.py`, `live_proxy/views.py`, `services/channel_service.py`)—patching only the defining module misses already-imported references.
+   - Remember Dispatcharr v0.34+ multi-worker realities: manual `run()` actions execute on **Celery workers** (not uWSGI stream workers), and sibling workers unload deleted plugins without calling `stop()`—so `is_enabled()` must fail closed if `PluginConfig` is queryable and absent.
+   - Guard global hot paths (especially `QuerySet.__iter__`) with `try/except` fallbacks on Redis errors so transient outages fall back to Dispatcharr's default order instead of raising. Snapshot `PluginConfig` and Redis counts once per selection rather than re-querying inside loops or log helpers.
    - Log through `context.get("logger")` in `run()` actions when provided, and never log credentials or stream passwords.
+
+5. **Testing Against Reality:**
+   - Keep test mocks strictly aligned with real Dispatcharr signatures and edge cases (prefer adding signature/contract parity checks against `../Dispatcharr/` when present). Test `stop()`, reload idempotency, consumer-module bindings, transient Redis failures, deleted `PluginConfig`, and clean up `sys.modules` in `tearDown`.
