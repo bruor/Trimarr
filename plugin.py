@@ -5,6 +5,7 @@ import os
 import random
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from functools import wraps
 from typing import Iterable, List, Optional, Tuple
@@ -26,6 +27,24 @@ DEFAULT_SETTINGS = {
 
 VALID_LOG_LEVELS = {"standard", "verbose", "errors"}
 
+# Direct `from ..url_utils import ...` bindings in Dispatcharr consumer modules
+_LIVE_PROXY_CONSUMER_BINDINGS = (
+    (
+        "apps.proxy.live_proxy.input.manager",
+        ("get_alternate_streams", "get_stream_info_for_switch"),
+    ),
+    (
+        "apps.proxy.live_proxy.views",
+        ("get_stream_info_for_switch", "pick_stream_m3u_profile_id"),
+    ),
+    (
+        "apps.proxy.live_proxy.services.channel_service",
+        ("get_stream_info_for_switch",),
+    ),
+)
+_ALT_PROFILE_HINT_TTL_SECONDS = 30.0
+_ALT_PROFILE_HINT_MAX_ENTRIES = 64
+
 
 def _in_selection_context() -> bool:
     return getattr(_SELECTION_CTX, "depth", 0) > 0
@@ -36,33 +55,97 @@ def _current_selection_source() -> str:
     return sources[-1] if sources else "live"
 
 
+def _current_preferred_profile_id() -> Optional[int]:
+    preferred = getattr(_SELECTION_CTX, "preferred_profile_ids", None)
+    return preferred[-1] if preferred else None
+
+
+def _record_alt_profile_hints(channel_id, alternate_streams) -> None:
+    if channel_id is None or not isinstance(alternate_streams, list):
+        return
+    hints = getattr(_SELECTION_CTX, "alt_profile_hints", None)
+    if hints is None:
+        hints = {}
+        _SELECTION_CTX.alt_profile_hints = hints
+    now = time.monotonic()
+    ch_key = str(channel_id)
+    for entry in alternate_streams:
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("stream_id")
+        pid = entry.get("profile_id")
+        if sid is None or pid is None:
+            continue
+        try:
+            key = (ch_key, int(sid))
+            hints.pop(key, None)
+            hints[key] = (int(pid), now)
+        except (TypeError, ValueError):
+            continue
+    while len(hints) > _ALT_PROFILE_HINT_MAX_ENTRIES:
+        oldest_key = next(iter(hints))
+        hints.pop(oldest_key, None)
+
+
+def _lookup_alt_profile_hint(channel_id, target_stream_id) -> Optional[int]:
+    if channel_id is None or target_stream_id is None:
+        return None
+    hints = getattr(_SELECTION_CTX, "alt_profile_hints", None)
+    if not hints:
+        return None
+    try:
+        key = (str(channel_id), int(target_stream_id))
+    except (TypeError, ValueError):
+        return None
+    item = hints.get(key)
+    if item is None:
+        return None
+    pid, ts = item
+    if time.monotonic() - ts > _ALT_PROFILE_HINT_TTL_SECONDS:
+        hints.pop(key, None)
+        return None
+    return pid
+
+
 @contextmanager
-def _profile_selection_context(source: str = "live"):
+def _profile_selection_context(
+    source: str = "live", preferred_profile_id: Optional[int] = None
+):
     _SELECTION_CTX.depth = getattr(_SELECTION_CTX, "depth", 0) + 1
     sources = getattr(_SELECTION_CTX, "sources", None)
     if sources is None:
         sources = []
         _SELECTION_CTX.sources = sources
     sources.append(source)
+    preferred = getattr(_SELECTION_CTX, "preferred_profile_ids", None)
+    if preferred is None:
+        preferred = []
+        _SELECTION_CTX.preferred_profile_ids = preferred
+    preferred.append(preferred_profile_id)
     try:
         yield
     finally:
         _SELECTION_CTX.depth = max(0, getattr(_SELECTION_CTX, "depth", 1) - 1)
         if sources:
             sources.pop()
+        if preferred:
+            preferred.pop()
 
 
 @contextmanager
 def _pause_selection_context():
     prev_depth = getattr(_SELECTION_CTX, "depth", 0)
     prev_sources = list(getattr(_SELECTION_CTX, "sources", []))
+    prev_preferred = list(getattr(_SELECTION_CTX, "preferred_profile_ids", []))
     _SELECTION_CTX.depth = 0
     _SELECTION_CTX.sources = []
+    _SELECTION_CTX.preferred_profile_ids = []
     try:
         yield
     finally:
         _SELECTION_CTX.depth = prev_depth
         _SELECTION_CTX.sources = prev_sources
+        _SELECTION_CTX.preferred_profile_ids = prev_preferred
 
 
 def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") -> list:
@@ -97,6 +180,7 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
             )
         return items
 
+    preferred_pid = _current_preferred_profile_id()
     with _pause_selection_context():
         active_items = [p for p in items if getattr(p, "is_active", True)]
         inactive_items = [p for p in items if not getattr(p, "is_active", True)]
@@ -123,6 +207,14 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
             return items
 
         sorted_active = ACTIVE_PLUGIN.sort_profiles_least_used(active_items, redis_client)
+        if preferred_pid is not None:
+            for idx, prof in enumerate(sorted_active):
+                if getattr(prof, "id", None) == preferred_pid:
+                    _eff, has_cap = ACTIVE_PLUGIN.get_profile_load_info(prof, redis_client)
+                    if has_cap:
+                        if idx > 0:
+                            sorted_active.insert(0, sorted_active.pop(idx))
+                    break
         ACTIVE_PLUGIN._log_selection_decision(
             source=source,
             candidates_before=active_items,
@@ -666,18 +758,28 @@ class Plugin:
             orig_stream_get_stream = Stream._trimarr_orig_get_stream
 
             @wraps(orig_stream_get_stream)
-            def patched_stream_get_stream(stream_self, preferred_profile_id=None, *args, **kwargs):
+            def patched_stream_get_stream(
+                stream_self, requester=None, preferred_profile_id=None, *args, **kwargs
+            ):
                 if (
                     not ACTIVE_PLUGIN
                     or not ACTIVE_PLUGIN.is_enabled()
                     or preferred_profile_id is not None
                 ):
                     return orig_stream_get_stream(
-                        stream_self, preferred_profile_id=preferred_profile_id, *args, **kwargs
+                        stream_self,
+                        requester=requester,
+                        preferred_profile_id=preferred_profile_id,
+                        *args,
+                        **kwargs,
                     )
                 with _profile_selection_context(source="live:Stream.get_stream"):
                     return orig_stream_get_stream(
-                        stream_self, preferred_profile_id=preferred_profile_id, *args, **kwargs
+                        stream_self,
+                        requester=requester,
+                        preferred_profile_id=preferred_profile_id,
+                        *args,
+                        **kwargs,
                     )
 
             patched_stream_get_stream._is_trimarr_patched = True
@@ -687,6 +789,9 @@ class Plugin:
         url_utils = self._import_module("apps.proxy.live_proxy.url_utils")
         if url_utils is None:
             return
+
+        wrappers = {}
+        orig_funcs = {}
 
         for fn_name in (
             "pick_stream_m3u_profile_id",
@@ -700,21 +805,79 @@ class Plugin:
                 setattr(url_utils, orig_attr, getattr(url_utils, fn_name))
 
             orig_fn = getattr(url_utils, orig_attr)
+            orig_funcs[fn_name] = orig_fn
 
-            def _make_wrapper(name, fn):
-                src = f"live:{name}"
+            if fn_name == "get_alternate_streams":
 
-                @wraps(fn)
-                def wrapped(*args, **kwargs):
+                @wraps(orig_fn)
+                def wrapped_get_alternate_streams(*args, _fn=orig_fn, **kwargs):
                     if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
-                        return fn(*args, **kwargs)
-                    with _profile_selection_context(source=src):
-                        return fn(*args, **kwargs)
+                        return _fn(*args, **kwargs)
+                    with _profile_selection_context(source="live:get_alternate_streams"):
+                        result = _fn(*args, **kwargs)
+                    channel_id = args[0] if len(args) >= 1 else kwargs.get("channel_id")
+                    _record_alt_profile_hints(channel_id, result)
+                    return result
 
-                wrapped._is_trimarr_patched = True
-                return wrapped
+                wrapped = wrapped_get_alternate_streams
+            elif fn_name == "get_stream_info_for_switch":
 
-            setattr(url_utils, fn_name, _make_wrapper(fn_name, orig_fn))
+                @wraps(orig_fn)
+                def wrapped_get_stream_info_for_switch(*args, _fn=orig_fn, **kwargs):
+                    if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                        return _fn(*args, **kwargs)
+                    channel_id = args[0] if len(args) >= 1 else kwargs.get("channel_id")
+                    target_stream_id = (
+                        args[1] if len(args) >= 2 else kwargs.get("target_stream_id")
+                    )
+                    target_profile_id = (
+                        args[2] if len(args) >= 3 else kwargs.get("target_profile_id")
+                    )
+                    hint_pid = None
+                    if target_stream_id is not None and target_profile_id is None:
+                        hint_pid = _lookup_alt_profile_hint(channel_id, target_stream_id)
+                    with _profile_selection_context(
+                        source="live:get_stream_info_for_switch",
+                        preferred_profile_id=hint_pid,
+                    ):
+                        return _fn(*args, **kwargs)
+
+                wrapped = wrapped_get_stream_info_for_switch
+            else:
+
+                def _make_wrapper(name, fn):
+                    src = f"live:{name}"
+
+                    @wraps(fn)
+                    def wrapped_fn(*args, **kwargs):
+                        if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                            return fn(*args, **kwargs)
+                        with _profile_selection_context(source=src):
+                            return fn(*args, **kwargs)
+
+                    return wrapped_fn
+
+                wrapped = _make_wrapper(fn_name, orig_fn)
+
+            wrapped._is_trimarr_patched = True
+            wrappers[fn_name] = wrapped
+            setattr(url_utils, fn_name, wrapped)
+
+        # Rebind direct `from ..url_utils import ...` references in already-loaded consumers.
+        for mod_path, fn_names in _LIVE_PROXY_CONSUMER_BINDINGS:
+            mod = sys.modules.get(mod_path)
+            if mod is None:
+                continue
+            for fn_name in fn_names:
+                if fn_name not in wrappers or not hasattr(mod, fn_name):
+                    continue
+                cur = getattr(mod, fn_name)
+                orig_fn = orig_funcs[fn_name]
+                if cur is orig_fn or getattr(cur, "_is_trimarr_patched", False):
+                    orig_attr = f"_trimarr_orig_{fn_name}"
+                    if not hasattr(mod, orig_attr):
+                        setattr(mod, orig_attr, orig_fn)
+                    setattr(mod, fn_name, wrappers[fn_name])
 
     def _hook_vod_proxy_views(self):
         vod_views = self._import_module("apps.proxy.vod_proxy.views")
@@ -877,7 +1040,7 @@ class Plugin:
 
         @wraps(orig_prepare)
         def patched_prepare_catchup_stream_attempt(
-            catchup_stream, *, timestamp, redis_client, reserve, profile=None
+            catchup_stream, *, timestamp, redis_client, reserve=True, profile=None
         ):
             if (
                 not ACTIVE_PLUGIN
@@ -895,6 +1058,18 @@ class Plugin:
 
             m3u_account = getattr(catchup_stream, "m3u_account", None)
             if m3u_account is None or getattr(m3u_account, "account_type", None) != "XC":
+                return orig_prepare(
+                    catchup_stream,
+                    timestamp=timestamp,
+                    redis_client=redis_client,
+                    reserve=reserve,
+                    profile=profile,
+                )
+
+            if (
+                hasattr(catchup_stream, "custom_properties")
+                and (catchup_stream.custom_properties or {}).get("stream_id") is None
+            ):
                 return orig_prepare(
                     catchup_stream,
                     timestamp=timestamp,
@@ -1064,6 +1239,17 @@ class Plugin:
                 orig_attr = f"_trimarr_orig_{fn_name}"
                 if hasattr(url_utils, orig_attr):
                     setattr(url_utils, fn_name, getattr(url_utils, orig_attr))
+
+        for mod_path, fn_names in _LIVE_PROXY_CONSUMER_BINDINGS:
+            mod = sys.modules.get(mod_path)
+            if mod is None:
+                continue
+            for fn_name in fn_names:
+                orig_attr = f"_trimarr_orig_{fn_name}"
+                if hasattr(mod, orig_attr) and getattr(
+                    getattr(mod, fn_name, None), "_is_trimarr_patched", False
+                ):
+                    setattr(mod, fn_name, getattr(mod, orig_attr))
 
         vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
         if vod_views is not None and hasattr(vod_views, "_trimarr_orig_get_m3u_profile"):
