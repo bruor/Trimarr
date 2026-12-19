@@ -26,6 +26,7 @@ DEFAULT_SETTINGS = {
 }
 
 VALID_LOG_LEVELS = {"standard", "verbose", "errors"}
+_UNSET = object()
 
 
 class _RedisReadError(Exception):
@@ -153,7 +154,13 @@ def _pause_selection_context():
         _SELECTION_CTX.preferred_profile_ids = prev_preferred
 
 
-def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") -> list:
+def _reorder_profiles_for_default_walk(
+    profiles_iterable,
+    source: str = "live",
+    *,
+    _config=_UNSET,
+    _db_available=None,
+) -> list:
     """
     Reorders an iterable of M3UAccountProfile instances for Dispatcharr callers that execute:
         default_profile = next((obj for obj in m3u_profiles if obj.is_default), None)
@@ -165,24 +172,26 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
     produces the exact least-connections walk order without mutating ORM cache instances.
     """
     items = list(profiles_iterable)
-    if (
-        len(items) <= 1
-        or not hasattr(items[0], "is_default")
-        or not ACTIVE_PLUGIN
-        or not ACTIVE_PLUGIN.is_enabled()
-    ):
-        if (
-            len(items) == 1
-            and hasattr(items[0], "is_default")
-            and ACTIVE_PLUGIN
-            and ACTIVE_PLUGIN.is_enabled()
-        ):
-            ACTIVE_PLUGIN._log_detail(
-                "[%s] %s: only 1 profile (%s), passthrough.",
-                source,
-                ACTIVE_PLUGIN._describe_account(None, items),
-                ACTIVE_PLUGIN._profile_label(items[0]),
-            )
+    if len(items) == 0 or not hasattr(items[0], "is_default") or not ACTIVE_PLUGIN:
+        return items
+
+    if _config is _UNSET or _db_available is None:
+        config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+    else:
+        config = _config
+        db_available = bool(_db_available)
+
+    if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
+        return items
+
+    if len(items) == 1:
+        ACTIVE_PLUGIN._log_detail(
+            "[%s] %s: only 1 profile (%s), passthrough.",
+            source,
+            ACTIVE_PLUGIN._describe_account(None, items),
+            ACTIVE_PLUGIN._profile_label(items[0]),
+            log_level=ACTIVE_PLUGIN._get_log_level(_config=config),
+        )
         return items
 
     preferred_pid = _current_preferred_profile_id()
@@ -199,6 +208,7 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
                 source,
                 ACTIVE_PLUGIN._describe_account(None, items),
                 len(active_items),
+                log_level=ACTIVE_PLUGIN._get_log_level(_config=config),
             )
             return items
 
@@ -212,11 +222,19 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
             return items
 
         try:
-            sorted_active = ACTIVE_PLUGIN.sort_profiles_least_used(active_items, redis_client)
+            load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(active_items, redis_client)
+            sorted_active = ACTIVE_PLUGIN.sort_profiles_least_used(
+                active_items,
+                redis_client,
+                _config=config,
+                _load_snapshot=load_snapshot,
+            )
             if preferred_pid is not None:
                 for idx, prof in enumerate(sorted_active):
                     if getattr(prof, "id", None) == preferred_pid:
-                        _eff, has_cap = ACTIVE_PLUGIN.get_profile_load_info(prof, redis_client)
+                        _prof_c, _cred_c, _eff, has_cap = ACTIVE_PLUGIN._get_snapshot_entry(
+                            prof, load_snapshot, redis_client
+                        )
                         if has_cap:
                             if idx > 0:
                                 sorted_active.insert(0, sorted_active.pop(idx))
@@ -227,6 +245,8 @@ def _reorder_profiles_for_default_walk(profiles_iterable, source: str = "live") 
                 sorted_active=sorted_active,
                 chosen_profile=sorted_active[0],
                 redis_client=redis_client,
+                _config=config,
+                _load_snapshot=load_snapshot,
             )
         except Exception as exc:
             ACTIVE_PLUGIN._log_warning(
@@ -524,9 +544,16 @@ class Plugin:
                 return f"Account (id={aid})"
         return "Account"
 
+    @staticmethod
+    def _profile_snapshot_key(profile):
+        pid = getattr(profile, "id", None)
+        return pid if pid is not None else id(profile)
+
     def _read_profile_pool_counts(self, profile, redis_client=None) -> Tuple[int, int, int, bool]:
         """
         Returns `(prof_count, cred_count, effective_count, has_capacity)` for a profile.
+        Reads per-profile and ServerGroup credential counters once per profile to avoid
+        redundant Redis round-trips and repeated credential-transform logging.
         """
         if redis_client is None:
             redis_client = self._get_redis_client()
@@ -537,6 +564,43 @@ class Plugin:
 
         conn_pool = self._import_module("apps.m3u.connection_pool")
         if conn_pool is not None:
+            has_pool_helpers = hasattr(
+                conn_pool, "get_enforced_server_group_for_profile"
+            ) and hasattr(conn_pool, "_credential_counter_key")
+            if has_pool_helpers:
+                if hasattr(conn_pool, "profile_connections_key"):
+                    prof_key = conn_pool.profile_connections_key(profile.id)
+                    try:
+                        prof_count = int(redis_client.get(prof_key) or 0)
+                    except Exception as exc:
+                        raise _RedisReadError(str(exc)) from exc
+                else:
+                    try:
+                        prof_count = int(
+                            conn_pool.get_profile_connection_count(profile, redis_client) or 0
+                        )
+                    except Exception as exc:
+                        raise _RedisReadError(str(exc)) from exc
+
+                group = conn_pool.get_enforced_server_group_for_profile(profile)
+                if group is None:
+                    cred_count = 0
+                    cred_has_cap = True
+                else:
+                    cred_key = conn_pool._credential_counter_key(profile, group)
+                    if not cred_key:
+                        cred_count = 0
+                        cred_has_cap = max_streams == 0
+                    else:
+                        try:
+                            cred_count = int(redis_client.get(cred_key) or 0)
+                        except Exception as exc:
+                            raise _RedisReadError(str(exc)) from exc
+                        cred_has_cap = True if max_streams == 0 else (cred_count < max_streams)
+
+                has_cap = True if max_streams == 0 else (prof_count < max_streams and cred_has_cap)
+                return prof_count, cred_count, max(prof_count, cred_count), has_cap
+
             try:
                 prof_count = int(conn_pool.get_profile_connection_count(profile, redis_client) or 0)
             except Exception as exc:
@@ -565,6 +629,24 @@ class Plugin:
         has_cap = True if max_streams == 0 else (prof_count < max_streams)
         return prof_count, 0, prof_count, has_cap
 
+    def _snapshot_profile_loads(self, profiles: Iterable, redis_client) -> dict:
+        """Read `(prof_count, cred_count, effective_count, has_cap)` once per profile."""
+        snapshot = {}
+        for prof in profiles:
+            key = self._profile_snapshot_key(prof)
+            if key not in snapshot:
+                snapshot[key] = self._read_profile_pool_counts(prof, redis_client)
+        return snapshot
+
+    def _get_snapshot_entry(
+        self, profile, load_snapshot: Optional[dict], redis_client=None
+    ) -> Tuple[int, int, int, bool]:
+        if load_snapshot is not None:
+            key = self._profile_snapshot_key(profile)
+            if key in load_snapshot:
+                return load_snapshot[key]
+        return self._read_profile_pool_counts(profile, redis_client)
+
     def get_profile_load_info(self, profile, redis_client=None) -> Tuple[int, bool]:
         """
         Returns `(effective_connections, has_capacity)` for an M3UAccountProfile.
@@ -576,9 +658,11 @@ class Plugin:
         )
         return effective_count, has_cap
 
-    def _format_profile_load(self, profile, redis_client=None) -> str:
-        prof_count, cred_count, effective_count, _has_cap = self._read_profile_pool_counts(
-            profile, redis_client
+    def _format_profile_load(
+        self, profile, redis_client=None, *, _load_snapshot: Optional[dict] = None
+    ) -> str:
+        prof_count, cred_count, effective_count, _has_cap = self._get_snapshot_entry(
+            profile, _load_snapshot, redis_client
         )
         max_streams = getattr(profile, "max_streams", 0) or 0
         max_label = "inf" if max_streams == 0 else str(max_streams)
@@ -602,17 +686,23 @@ class Plugin:
         redis_client=None,
         extra_note: Optional[str] = None,
         all_at_capacity: Optional[bool] = None,
+        _config=_UNSET,
+        _load_snapshot: Optional[dict] = None,
     ) -> None:
-        config = self._get_plugin_config()
+        config = self._get_plugin_config() if _config is _UNSET else _config
         lvl = self._get_log_level(_config=config)
         if lvl == "errors" and not logger.isEnabledFor(logging.DEBUG):
             return
         if not candidates_before or not sorted_active:
             return
 
+        snapshot = _load_snapshot
+        if snapshot is None and redis_client is not None:
+            snapshot = self._snapshot_profile_loads(sorted_active, redis_client)
+
         if all_at_capacity is None:
             all_at_capacity = not any(
-                self.get_profile_load_info(p, redis_client)[1] for p in sorted_active
+                self._get_snapshot_entry(p, snapshot, redis_client)[3] for p in sorted_active
             )
 
         chosen = chosen_profile or sorted_active[0]
@@ -638,9 +728,16 @@ class Plugin:
             self.get_setting("tie_breaker", "default_first", _config=config) or "default_first"
         ).strip().lower()
         acct_label = self._describe_account(account, sorted_active)
-        order_str = ", ".join(self._format_profile_load(p, redis_client) for p in sorted_active)
-        chosen_load = self._format_profile_load(chosen, redis_client)
-        def_load = self._format_profile_load(default_profile, redis_client)
+        order_str = ", ".join(
+            self._format_profile_load(p, redis_client, _load_snapshot=snapshot)
+            for p in sorted_active
+        )
+        chosen_load = self._format_profile_load(
+            chosen, redis_client, _load_snapshot=snapshot
+        )
+        def_load = self._format_profile_load(
+            default_profile, redis_client, _load_snapshot=snapshot
+        )
 
         if all_at_capacity:
             action_desc = f"all profiles at capacity; candidate={chosen_load} vs default={def_load}"
@@ -664,7 +761,14 @@ class Plugin:
         else:
             logger.debug(msg, *args)
 
-    def sort_profiles_least_used(self, profiles: Iterable, redis_client=None) -> List:
+    def sort_profiles_least_used(
+        self,
+        profiles: Iterable,
+        redis_client=None,
+        *,
+        _config=_UNSET,
+        _load_snapshot: Optional[dict] = None,
+    ) -> List:
         """
         Sorts candidate M3UAccountProfile objects so that:
         1. Profiles with available capacity come before profiles at capacity.
@@ -683,10 +787,20 @@ class Plugin:
         if redis_client is None:
             return profile_list
 
-        tie_breaker = str(self.get_setting("tie_breaker", "default_first") or "default_first").strip().lower()
+        config = self._get_plugin_config() if _config is _UNSET else _config
+        snapshot = (
+            _load_snapshot
+            if _load_snapshot is not None
+            else self._snapshot_profile_loads(profile_list, redis_client)
+        )
+        tie_breaker = str(
+            self.get_setting("tie_breaker", "default_first", _config=config) or "default_first"
+        ).strip().lower()
 
         def sort_key(prof):
-            effective_count, has_capacity = self.get_profile_load_info(prof, redis_client)
+            _prof_c, _cred_c, effective_count, has_capacity = self._get_snapshot_entry(
+                prof, snapshot, redis_client
+            )
             orig_default = getattr(
                 prof, "_trimarr_orig_is_default", getattr(prof, "is_default", False)
             )
@@ -741,7 +855,8 @@ class Plugin:
 
             selection_source = _current_selection_source()
             with _pause_selection_context():
-                if not ACTIVE_PLUGIN.is_enabled():
+                config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+                if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
                     return orig_iter(qs_self)
 
                 # Cache the reordered list on this specific QuerySet instance so two back-to-back
@@ -754,7 +869,10 @@ class Plugin:
                 raw_items = list(orig_iter(qs_self))
                 try:
                     reordered = _reorder_profiles_for_default_walk(
-                        raw_items, source=selection_source
+                        raw_items,
+                        source=selection_source,
+                        _config=config,
+                        _db_available=db_available,
                     )
                 except Exception as exc:
                     ACTIVE_PLUGIN._log_warning(
@@ -1021,11 +1139,18 @@ class Plugin:
                         restrict_to_profile_ids=restrict_to_profile_ids,
                     )
 
+                config, _db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+                load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(candidates, redis_client)
                 sorted_candidates = ACTIVE_PLUGIN.sort_profiles_least_used(
-                    candidates, redis_client
+                    candidates,
+                    redis_client,
+                    _config=config,
+                    _load_snapshot=load_snapshot,
                 )
                 for candidate in sorted_candidates:
-                    _count, has_cap = ACTIVE_PLUGIN.get_profile_load_info(candidate, redis_client)
+                    _prof_c, _cred_c, _count, has_cap = ACTIVE_PLUGIN._get_snapshot_entry(
+                        candidate, load_snapshot, redis_client
+                    )
                     if has_cap:
                         result = orig_get_m3u_profile(
                             m3u_account,
@@ -1043,6 +1168,8 @@ class Plugin:
                                 redis_client=redis_client,
                                 extra_note=f"session={session_id}" if session_id else None,
                                 all_at_capacity=False,
+                                _config=config,
+                                _load_snapshot=load_snapshot,
                             )
                             return result
 
@@ -1056,6 +1183,8 @@ class Plugin:
                         redis_client=redis_client,
                         extra_note=f"session={session_id}" if session_id else None,
                         all_at_capacity=True,
+                        _config=config,
+                        _load_snapshot=load_snapshot,
                     )
             except Exception as exc:
                 ACTIVE_PLUGIN._log_warning(
@@ -1142,8 +1271,13 @@ class Plugin:
                         profile=profile,
                     )
 
+                config, _db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+                load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(m3u_profiles, redis_client)
                 sorted_profiles = ACTIVE_PLUGIN.sort_profiles_least_used(
-                    m3u_profiles, redis_client
+                    m3u_profiles,
+                    redis_client,
+                    _config=config,
+                    _load_snapshot=load_snapshot,
                 )
                 any_capacity_blocked = False
                 for candidate in sorted_profiles:
@@ -1165,6 +1299,8 @@ class Plugin:
                                 redis_client=redis_client,
                                 extra_note=f"timezone_profile={getattr(default_profile, 'name', '')}(id={default_profile.id})",
                                 all_at_capacity=False,
+                                _config=config,
+                                _load_snapshot=load_snapshot,
                             )
                         return target, False
                     if capacity_blocked:
@@ -1180,6 +1316,8 @@ class Plugin:
                         redis_client=redis_client,
                         extra_note=f"timezone_profile={getattr(default_profile, 'name', '')}(id={default_profile.id})",
                         all_at_capacity=True,
+                        _config=config,
+                        _load_snapshot=load_snapshot,
                     )
                 return None, any_capacity_blocked
             except Exception as exc:
@@ -1216,10 +1354,13 @@ class Plugin:
                 profiles_by_account = orig_get_allowed(user)
                 if (
                     not ACTIVE_PLUGIN
-                    or not ACTIVE_PLUGIN.is_enabled()
                     or not isinstance(profiles_by_account, dict)
                     or not profiles_by_account
                 ):
+                    return profiles_by_account
+
+                config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+                if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
                     return profiles_by_account
 
                 try:
@@ -1231,8 +1372,14 @@ class Plugin:
                     else:
                         for account_id, prof_list in list(profiles_by_account.items()):
                             if len(prof_list) > 1:
-                                sorted_list = ACTIVE_PLUGIN.sort_profiles_least_used(
+                                load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(
                                     prof_list, redis_client
+                                )
+                                sorted_list = ACTIVE_PLUGIN.sort_profiles_least_used(
+                                    prof_list,
+                                    redis_client,
+                                    _config=config,
+                                    _load_snapshot=load_snapshot,
                                 )
                                 profiles_by_account[account_id] = sorted_list
                                 ACTIVE_PLUGIN._log_selection_decision(
@@ -1241,6 +1388,8 @@ class Plugin:
                                     sorted_active=sorted_list,
                                     chosen_profile=sorted_list[0],
                                     redis_client=redis_client,
+                                    _config=config,
+                                    _load_snapshot=load_snapshot,
                                 )
                 except Exception as exc:
                     ACTIVE_PLUGIN._log_warning(
@@ -1477,14 +1626,21 @@ class Plugin:
                     if not active_profiles:
                         continue
 
+                    config, _db_avail = self._lookup_plugin_config()
+                    load_snapshot = self._snapshot_profile_loads(active_profiles, redis_client)
                     sorted_profiles = self.sort_profiles_least_used(
-                        active_profiles, redis_client
+                        active_profiles,
+                        redis_client,
+                        _config=config,
+                        _load_snapshot=load_snapshot,
                     )
                     next_profile = None
                     prof_details = []
 
                     for p in sorted_profiles:
-                        count, has_cap = self.get_profile_load_info(p, redis_client)
+                        _prof_c, _cred_c, count, has_cap = self._get_snapshot_entry(
+                            p, load_snapshot, redis_client
+                        )
                         if next_profile is None and has_cap:
                             next_profile = p
                         max_label = "unlimited" if (p.max_streams or 0) == 0 else str(p.max_streams)
