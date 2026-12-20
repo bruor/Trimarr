@@ -69,8 +69,8 @@ flowchart LR
 
 ## Installation
 
-1. Download `trimarr.zip` from the [latest GitHub Release](https://github.com/bruor/Trimarr/releases/latest).
-2. In Dispatcharr, go to **Settings → Plugins → Import Plugin** and upload `trimarr.zip`.
+1. Download `Trimarr-<version>.zip` from the [latest GitHub Release](https://github.com/bruor/Trimarr/releases/latest).
+2. In Dispatcharr, go to **Settings → Plugins → Import Plugin** and upload `Trimarr-<version>.zip`.
 3. Toggle **Trimarr** to **Enabled**.
 
 ---

@@ -63,23 +63,24 @@ jobs:
           fi
 
       - name: Package Trimarr zip
-        if: github.event_name != 'pull_request' && steps.version.outputs.exists != 'true'
+        if: (github.event_name != 'pull_request' && steps.version.outputs.exists != 'true') || github.event_name == 'workflow_dispatch'
         run: |
-          mkdir -p build/trimarr
+          PLUGIN_VER="${{ steps.version.outputs.version }}"
+          rm -rf build && mkdir -p build/trimarr
           cp plugin.json plugin.py README.md build/trimarr/
-          cd build && zip -r ../trimarr.zip trimarr/
+          cd build && zip -r "../Trimarr-${PLUGIN_VER}.zip" trimarr/
           cd ..
-          sha256sum trimarr.zip > trimarr.zip.sha256
+          sha256sum "Trimarr-${PLUGIN_VER}.zip" > "Trimarr-${PLUGIN_VER}.zip.sha256"
 
       - name: Publish GitHub Release
-        if: github.event_name != 'pull_request' && steps.version.outputs.exists != 'true'
+        if: (github.event_name != 'pull_request' && steps.version.outputs.exists != 'true') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Trimarr ${{ steps.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: |
-            trimarr.zip
-            trimarr.zip.sha256
+            Trimarr-${{ steps.version.outputs.version }}.zip
+            Trimarr-${{ steps.version.outputs.version }}.zip.sha256
           generate_release_notes: true
           make_latest: true

@@ -15,10 +15,10 @@ Follow these rules whenever creating, modifying, testing, or packaging a Dispatc
    - Declare `"manifest_version": 2` in `plugin.json` and list all required capabilities accurately (e.g. `outbound_network`, `proxy_internals`, `user_data`, `background_tasks`, `filesystem_write`).
    - Use pure numeric dotted semver strings (`X.Y.Z`) so Dispatcharr's `version_utils.get_plugin_status()` can accurately compare installed vs. repository versions.
    - Keep `version` identical between `plugin.json` and `Plugin.version` in `plugin.py`.
-   - **Manifest-driven release rule:** GitHub Actions only builds and publishes a release ZIP when the corresponding tag (`v<version>` for Trimarr) does not already exist on `origin`. Before committing/pushing plugin code changes intended for release, increment `version` in **both** `plugin.json` and `plugin.py`.
+   - **Manifest-driven release rule:** GitHub Actions only builds and publishes `Trimarr-<version>.zip` when the corresponding tag (`v<version>` for Trimarr) does not already exist on `origin` (or when manually re-run via `workflow_dispatch`). Before committing/pushing plugin code changes intended for release, increment `version` in **both** `plugin.json` and `plugin.py`.
 
 3. **Self-Contained ZIP Packaging:**
-   - Plugins are distributed as ZIP archives (`build/<slug>/` containing `plugin.json`, `plugin.py`, `README.md`, and optional `logo.png`).
+   - Plugins are distributed as versioned ZIP archives (`Trimarr-<version>.zip`, structured as `build/<slug>/` containing `plugin.json`, `plugin.py`, `README.md`, and optional `logo.png`).
    - Keep runtime dependencies self-contained: use only the Python standard library or packages already bundled by Dispatcharr (such as `requests`, `django`, `redis`, `celery`). Do not rely on `external_dependencies` to auto-install third-party packages.
 
 4. **Lifecycle, Hook Safety & Multi-Worker Realities:**
