@@ -63,7 +63,7 @@ flowchart LR
 - **Redirect & Unlimited (`max_streams=0`) Note:** Dispatcharr does not increment `profile_connections:{id}` Redis counters for Redirect-mode streams or profiles with `max_streams=0`. Use **`tie_breaker: random`** if you want those connections distributed across profiles instead of defaulting to `cred1`.
 - **Safe Session & Timezone Handling:** Preserves existing sticky VOD sessions for mid-playback HTTP `Range` seeks, reselects cleanly if a sticky profile becomes inactive/disallowed, and keeps the default profile's timezone intact for Catch-Up / Timeshift streams.
 - **Configurable Tie-Breakers:** Choose deterministic default-first ordering, lowest capacity utilization percentage (`active / max_streams`), or random distribution across tied logins (with failover profile pinning so switch lookups stay aligned with the chosen alternate stream).
-- **Live UI Configuration & Diagnostics:** Settings changes apply immediately across workers with no Dispatcharr restart, deleting the plugin fails closed across sibling workers, and built-in UI actions let you verify hooks and inspect live per-profile counts anytime.
+- **Zero-Restart Lifecycle & Live Diagnostics:** On Dispatcharr `v0.35.0+`, installs, enables, updates, disables, removals, and settings changes require no restart — they apply immediately on the handling worker and converge within ≤10 seconds across sibling uWSGI/Celery workers via Dispatcharr's revision tracking, with deleted plugins failing closed immediately and automatically unhooking/cleaning up on unload. Built-in UI actions let you verify the active version, hook generation, and live per-profile counts anytime.
 
 ---
 
@@ -87,7 +87,7 @@ flowchart LR
 
 ### UI Actions
 
-- **Check Hook Status (`status_check`):** Confirms Trimarr is enabled and verifies all runtime hooks on the executing Dispatcharr Celery worker process (reports `partial` if any target is unhooked).
+- **Check Hook Status (`status_check`):** Confirms Trimarr is enabled, reports the active plugin `version`, and verifies all runtime hooks belong to the current loaded generation on the executing Dispatcharr Celery worker process (reports `partial` if any target is unhooked or stale).
 - **Inspect Profile Load (`inspect_profiles`):** Lists live connection counts (`active / max_streams`, plus `local`/`group` breakdown for shared `ServerGroup` pools) for every active M3U account and shows which profile will be picked next (warns if Redis is unavailable or an account lacks an active default profile).
 
 ### Example Log Output

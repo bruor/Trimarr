@@ -6,14 +6,28 @@ import random
 import sys
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from functools import wraps
 from typing import Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-# Module-level pointer to the active plugin instance
-ACTIVE_PLUGIN = None
+# Weak reference to the active plugin instance so PluginManager._registry[key].instance
+# remains the sole strong owner. Dropping/replacing the plugin on any worker automatically
+# triggers hook restoration via weakref.finalize without requiring stop().
+_ACTIVE_PLUGIN_REF = None
+
+
+def _get_active_plugin():
+    ref = _ACTIVE_PLUGIN_REF
+    return ref() if ref is not None else None
+
+
+def __getattr__(name: str):
+    if name == "ACTIVE_PLUGIN":
+        return _get_active_plugin()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Thread-local state to scope QuerySet/profile reordering strictly to stream selection calls
 _SELECTION_CTX = threading.local()
@@ -154,6 +168,147 @@ def _pause_selection_context():
         _SELECTION_CTX.preferred_profile_ids = prev_preferred
 
 
+def _resolve_hook_base(target_obj, attr_name: str, orig_attr_name: str):
+    """
+    Resolve `(base_fn, true_orig)` for installing a Trimarr wrapper on `target_obj.attr_name`.
+    Preserves third-party wrappers stacked on top of Trimarr while preventing double-wrapping
+    across repeated hot-updates or upgrades from legacy `_is_trimarr_patched`-only wrappers.
+    """
+    cur = getattr(target_obj, attr_name)
+    if not hasattr(target_obj, orig_attr_name):
+        setattr(target_obj, orig_attr_name, cur)
+        return cur, cur
+
+    true_orig = getattr(target_obj, orig_attr_name)
+    if cur is true_orig:
+        return true_orig, true_orig
+
+    if getattr(cur, "_is_trimarr_patched", False):
+        return getattr(cur, "_trimarr_prev_fn", true_orig), true_orig
+
+    return cur, true_orig
+
+
+def _stamp_wrapper(wrapper, token, prev_fn):
+    wrapper._is_trimarr_patched = True
+    wrapper._trimarr_hook_token = token
+    wrapper._trimarr_prev_fn = prev_fn
+    return wrapper
+
+
+def _restore_if_owned(
+    target_obj, attr_name: str, orig_attr_name: str, token, *, fallback_orig=None
+) -> bool:
+    cur = getattr(target_obj, attr_name, None)
+    if cur is None or getattr(cur, "_trimarr_hook_token", None) is not token:
+        return False
+
+    prev = getattr(cur, "_trimarr_prev_fn", None)
+    if prev is None:
+        prev = getattr(target_obj, orig_attr_name, None)
+    if prev is None:
+        prev = fallback_orig
+    if prev is None:
+        return False
+
+    setattr(target_obj, attr_name, prev)
+    return True
+
+
+def _unhook_for_token(token) -> int:
+    """
+    Restore every Dispatcharr attribute whose current wrapper matches `token`.
+    Never imports unloaded modules and never queries/closes DB connections.
+    """
+    restored = 0
+
+    qs_mod = sys.modules.get("django.db.models.query")
+    if qs_mod is not None and hasattr(qs_mod, "QuerySet"):
+        if _restore_if_owned(qs_mod.QuerySet, "__iter__", "_trimarr_orig_iter", token):
+            restored += 1
+
+    channels_mod = sys.modules.get("apps.channels.models")
+    if channels_mod is not None:
+        Channel = getattr(channels_mod, "Channel", None)
+        if Channel is not None and _restore_if_owned(
+            Channel, "get_stream", "_trimarr_orig_get_stream", token
+        ):
+            restored += 1
+        Stream = getattr(channels_mod, "Stream", None)
+        if Stream is not None and _restore_if_owned(
+            Stream, "get_stream", "_trimarr_orig_get_stream", token
+        ):
+            restored += 1
+
+    url_utils = sys.modules.get("apps.proxy.live_proxy.url_utils")
+    if url_utils is not None:
+        for fn_name in (
+            "pick_stream_m3u_profile_id",
+            "get_stream_info_for_switch",
+            "get_alternate_streams",
+        ):
+            orig_attr = f"_trimarr_orig_{fn_name}"
+            if _restore_if_owned(url_utils, fn_name, orig_attr, token):
+                restored += 1
+
+    for mod_path, fn_names in _LIVE_PROXY_CONSUMER_BINDINGS:
+        mod = sys.modules.get(mod_path)
+        if mod is None:
+            continue
+        for fn_name in fn_names:
+            orig_attr = f"_trimarr_orig_{fn_name}"
+            fallback = (
+                getattr(url_utils, orig_attr, None) if url_utils is not None else None
+            )
+            if _restore_if_owned(mod, fn_name, orig_attr, token, fallback_orig=fallback):
+                restored += 1
+
+    vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
+    if vod_views is not None and _restore_if_owned(
+        vod_views, "_get_m3u_profile", "_trimarr_orig_get_m3u_profile", token
+    ):
+        restored += 1
+
+    ts_views = sys.modules.get("apps.timeshift.views")
+    if ts_views is not None and _restore_if_owned(
+        ts_views,
+        "_prepare_catchup_stream_attempt",
+        "_trimarr_orig_prepare_catchup_stream_attempt",
+        token,
+    ):
+        restored += 1
+
+    m3u_utils = sys.modules.get("apps.m3u.utils")
+    if m3u_utils is not None and _restore_if_owned(
+        m3u_utils,
+        "get_allowed_m3u_profiles",
+        "_trimarr_orig_get_allowed_m3u_profiles",
+        token,
+    ):
+        restored += 1
+
+    return restored
+
+
+def _finalize_plugin_hooks(token, stop_state: dict) -> None:
+    """
+    Automatic cleanup invoked via weakref.finalize when a Plugin instance is garbage-collected
+    (e.g. sibling workers unloading a disabled/deleted/replaced plugin without calling stop()).
+    """
+    global _ACTIVE_PLUGIN_REF
+    restored = _unhook_for_token(token)
+    if _ACTIVE_PLUGIN_REF is not None and _ACTIVE_PLUGIN_REF() is None:
+        _ACTIVE_PLUGIN_REF = None
+    if restored > 0:
+        lvl = str(stop_state.get("log_level", "standard") or "standard").strip().lower()
+        if lvl not in VALID_LOG_LEVELS:
+            lvl = "standard"
+        if lvl in ("standard", "verbose"):
+            logger.info("[Trimarr] Plugin unloaded on worker; restored %d hook(s).", restored)
+        else:
+            logger.debug("[Trimarr] Plugin unloaded on worker; restored %d hook(s).", restored)
+
+
 def _reorder_profiles_for_default_walk(
     profiles_iterable,
     source: str = "live",
@@ -161,6 +316,7 @@ def _reorder_profiles_for_default_walk(
     _config=_UNSET,
     _db_available=None,
     _preferred_profile_id=_UNSET,
+    _plugin=None,
 ) -> list:
     """
     Reorders an iterable of M3UAccountProfile instances for Dispatcharr callers that execute:
@@ -173,25 +329,26 @@ def _reorder_profiles_for_default_walk(
     produces the exact least-connections walk order without mutating ORM cache instances.
     """
     items = list(profiles_iterable)
-    if len(items) == 0 or not hasattr(items[0], "is_default") or not ACTIVE_PLUGIN:
+    plugin = _plugin if _plugin is not None else _get_active_plugin()
+    if len(items) == 0 or not hasattr(items[0], "is_default") or plugin is None:
         return items
 
     if _config is _UNSET or _db_available is None:
-        config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
+        config, db_available = plugin._lookup_plugin_config()
     else:
         config = _config
         db_available = bool(_db_available)
 
-    if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
+    if not plugin.is_enabled(_config=config, _db_available=db_available):
         return items
 
     if len(items) == 1:
-        ACTIVE_PLUGIN._log_detail(
+        plugin._log_detail(
             "[%s] %s: only 1 profile (%s), passthrough.",
             source,
-            ACTIVE_PLUGIN._describe_account(None, items),
-            ACTIVE_PLUGIN._profile_label(items[0]),
-            log_level=ACTIVE_PLUGIN._get_log_level(_config=config),
+            plugin._describe_account(None, items),
+            plugin._profile_label(items[0]),
+            log_level=plugin._get_log_level(_config=config),
         )
         return items
 
@@ -208,27 +365,27 @@ def _reorder_profiles_for_default_walk(
         # preserve that condition so callers still detect `default_profile is None`.
         has_active_default = any(getattr(p, "is_default", False) for p in active_items)
         if not has_active_default or not active_items:
-            ACTIVE_PLUGIN._log_detail(
+            plugin._log_detail(
                 "[%s] %s: no active default profile found (%d active), passthrough.",
                 source,
-                ACTIVE_PLUGIN._describe_account(None, items),
+                plugin._describe_account(None, items),
                 len(active_items),
-                log_level=ACTIVE_PLUGIN._get_log_level(_config=config),
+                log_level=plugin._get_log_level(_config=config),
             )
             return items
 
-        redis_client = ACTIVE_PLUGIN._get_redis_client()
+        redis_client = plugin._get_redis_client()
         if redis_client is None:
-            ACTIVE_PLUGIN._log_warning(
+            plugin._log_warning(
                 "[%s] %s: Redis unavailable, falling back to default linear order.",
                 source,
-                ACTIVE_PLUGIN._describe_account(None, items),
+                plugin._describe_account(None, items),
             )
             return items
 
         try:
-            load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(active_items, redis_client)
-            sorted_active = ACTIVE_PLUGIN.sort_profiles_least_used(
+            load_snapshot = plugin._snapshot_profile_loads(active_items, redis_client)
+            sorted_active = plugin.sort_profiles_least_used(
                 active_items,
                 redis_client,
                 _config=config,
@@ -237,14 +394,14 @@ def _reorder_profiles_for_default_walk(
             if preferred_pid is not None:
                 for idx, prof in enumerate(sorted_active):
                     if getattr(prof, "id", None) == preferred_pid:
-                        _prof_c, _cred_c, _eff, has_cap = ACTIVE_PLUGIN._get_snapshot_entry(
+                        _prof_c, _cred_c, _eff, has_cap = plugin._get_snapshot_entry(
                             prof, load_snapshot, redis_client
                         )
                         if has_cap:
                             if idx > 0:
                                 sorted_active.insert(0, sorted_active.pop(idx))
                         break
-            ACTIVE_PLUGIN._log_selection_decision(
+            plugin._log_selection_decision(
                 source=source,
                 candidates_before=active_items,
                 sorted_active=sorted_active,
@@ -254,10 +411,10 @@ def _reorder_profiles_for_default_walk(
                 _load_snapshot=load_snapshot,
             )
         except Exception as exc:
-            ACTIVE_PLUGIN._log_warning(
+            plugin._log_warning(
                 "[%s] %s: Redis read error (%s), falling back to default linear order.",
                 source,
-                ACTIVE_PLUGIN._describe_account(None, items),
+                plugin._describe_account(None, items),
                 exc,
             )
             return items
@@ -280,7 +437,7 @@ def _reorder_profiles_for_default_walk(
 
 class Plugin:
     name = "Trimarr"
-    version = "1.2.1"
+    version = "1.2.2"
     description = (
         "Load-balances provider connections across all active M3U account profiles "
         "using least-connections selection instead of linear failover."
@@ -363,8 +520,9 @@ class Plugin:
     ]
 
     def __init__(self):
-        global ACTIVE_PLUGIN
-        ACTIVE_PLUGIN = self
+        global _ACTIVE_PLUGIN_REF
+        self._hook_token = object()
+        self._stop_state = {"log_level": "standard"}
         self._cached_settings = {}
         try:
             self._folder_key = (
@@ -374,7 +532,12 @@ class Plugin:
             )
         except Exception:
             self._folder_key = ""
+        _ACTIVE_PLUGIN_REF = weakref.ref(self)
         self._inject_hooks()
+        self._finalizer = weakref.finalize(
+            self, _finalize_plugin_hooks, self._hook_token, self._stop_state
+        )
+        self._finalizer.atexit = False
         hook_states = self._get_hook_states()
         hook_summary = ", ".join(
             f"{k}={'ok' if v else 'missing'}" for k, v in hook_states.items()
@@ -383,8 +546,10 @@ class Plugin:
         config = self._get_plugin_config()
         tie_breaker = self.get_setting("tie_breaker", "default_first", _config=config)
         log_level = self._get_log_level(_config=config)
+        self._stop_state["log_level"] = log_level
         self._log_lifecycle(
-            "Plugin initialized (tie_breaker=%s, log_level=%s, hooks=[%s]).",
+            "Plugin v%s initialized (tie_breaker=%s, log_level=%s, hooks=[%s]).",
+            self.version,
             tie_breaker,
             log_level,
             hook_summary,
@@ -502,7 +667,11 @@ class Plugin:
 
     def _get_log_level(self, _config=None) -> str:
         val = str(self.get_setting("log_level", "standard", _config=_config) or "standard").strip().lower()
-        return val if val in VALID_LOG_LEVELS else "standard"
+        resolved = val if val in VALID_LOG_LEVELS else "standard"
+        stop_state = getattr(self, "_stop_state", None)
+        if isinstance(stop_state, dict):
+            stop_state["log_level"] = resolved
+        return resolved
 
     def _log_lifecycle(self, msg: str, *args, log_level: Optional[str] = None, act_logger=None):
         lvl = log_level or self._get_log_level()
@@ -839,24 +1008,25 @@ class Plugin:
             return
 
         QuerySet = qs_mod.QuerySet
-        if not hasattr(QuerySet, "_trimarr_orig_iter"):
-            QuerySet._trimarr_orig_iter = QuerySet.__iter__
+        base_iter, _orig_iter = _resolve_hook_base(QuerySet, "__iter__", "_trimarr_orig_iter")
 
-        orig_iter = QuerySet._trimarr_orig_iter
-
-        @wraps(orig_iter)
+        @wraps(base_iter)
         def patched_iter(qs_self):
             # Fast-path checks MUST NOT trigger any database queries (such as is_enabled()),
             # because Django's `.first()` / `.exists()` / QuerySet evaluation itself calls
             # `QuerySet.__iter__`, which would cause infinite recursion if `_in_selection_context()`
             # is active.
-            if not _in_selection_context() or ACTIVE_PLUGIN is None:
-                return orig_iter(qs_self)
+            if not _in_selection_context():
+                return base_iter(qs_self)
+
+            plugin = _get_active_plugin()
+            if plugin is None:
+                return base_iter(qs_self)
 
             model = getattr(qs_self, "model", None)
             model_name = getattr(model, "__name__", "")
             if model_name != "M3UAccountProfile":
-                return orig_iter(qs_self)
+                return base_iter(qs_self)
 
             selection_source = _current_selection_source()
             preferred_pid = _current_preferred_profile_id()
@@ -869,11 +1039,11 @@ class Plugin:
                 if cached is not None:
                     return iter(cached)
 
-                config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
-                if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
-                    return orig_iter(qs_self)
+                config, db_available = plugin._lookup_plugin_config()
+                if not plugin.is_enabled(_config=config, _db_available=db_available):
+                    return base_iter(qs_self)
 
-                raw_items = list(orig_iter(qs_self))
+                raw_items = list(base_iter(qs_self))
                 try:
                     reordered = _reorder_profiles_for_default_walk(
                         raw_items,
@@ -881,9 +1051,10 @@ class Plugin:
                         _config=config,
                         _db_available=db_available,
                         _preferred_profile_id=preferred_pid,
+                        _plugin=plugin,
                     )
                 except Exception as exc:
-                    ACTIVE_PLUGIN._log_warning(
+                    plugin._log_warning(
                         "[%s] Error reordering M3U profiles in QuerySet.__iter__, keeping default order: %s",
                         selection_source,
                         exc,
@@ -895,8 +1066,7 @@ class Plugin:
                     pass
                 return iter(reordered)
 
-        patched_iter._is_trimarr_patched = True
-        QuerySet.__iter__ = patched_iter
+        QuerySet.__iter__ = _stamp_wrapper(patched_iter, self._hook_token, base_iter)
 
     def _hook_channels_models(self):
         channels_mod = self._import_module("apps.channels.models")
@@ -906,39 +1076,40 @@ class Plugin:
         # Hook Channel.get_stream
         Channel = getattr(channels_mod, "Channel", None)
         if Channel is not None and hasattr(Channel, "get_stream"):
-            if not hasattr(Channel, "_trimarr_orig_get_stream"):
-                Channel._trimarr_orig_get_stream = Channel.get_stream
+            base_channel_get_stream, _orig_channel_get_stream = _resolve_hook_base(
+                Channel, "get_stream", "_trimarr_orig_get_stream"
+            )
 
-            orig_channel_get_stream = Channel._trimarr_orig_get_stream
-
-            @wraps(orig_channel_get_stream)
+            @wraps(base_channel_get_stream)
             def patched_channel_get_stream(channel_self, *args, **kwargs):
-                if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
-                    return orig_channel_get_stream(channel_self, *args, **kwargs)
+                plugin = _get_active_plugin()
+                if plugin is None or not plugin.is_enabled():
+                    return base_channel_get_stream(channel_self, *args, **kwargs)
                 with _profile_selection_context(source="live:Channel.get_stream"):
-                    return orig_channel_get_stream(channel_self, *args, **kwargs)
+                    return base_channel_get_stream(channel_self, *args, **kwargs)
 
-            patched_channel_get_stream._is_trimarr_patched = True
-            Channel.get_stream = patched_channel_get_stream
+            Channel.get_stream = _stamp_wrapper(
+                patched_channel_get_stream, self._hook_token, base_channel_get_stream
+            )
 
         # Hook Stream.get_stream
         Stream = getattr(channels_mod, "Stream", None)
         if Stream is not None and hasattr(Stream, "get_stream"):
-            if not hasattr(Stream, "_trimarr_orig_get_stream"):
-                Stream._trimarr_orig_get_stream = Stream.get_stream
+            base_stream_get_stream, _orig_stream_get_stream = _resolve_hook_base(
+                Stream, "get_stream", "_trimarr_orig_get_stream"
+            )
 
-            orig_stream_get_stream = Stream._trimarr_orig_get_stream
-
-            @wraps(orig_stream_get_stream)
+            @wraps(base_stream_get_stream)
             def patched_stream_get_stream(
                 stream_self, requester=None, preferred_profile_id=None, *args, **kwargs
             ):
+                plugin = _get_active_plugin()
                 if (
-                    not ACTIVE_PLUGIN
-                    or not ACTIVE_PLUGIN.is_enabled()
+                    plugin is None
+                    or not plugin.is_enabled()
                     or preferred_profile_id is not None
                 ):
-                    return orig_stream_get_stream(
+                    return base_stream_get_stream(
                         stream_self,
                         requester=requester,
                         preferred_profile_id=preferred_profile_id,
@@ -946,7 +1117,7 @@ class Plugin:
                         **kwargs,
                     )
                 with _profile_selection_context(source="live:Stream.get_stream"):
-                    return orig_stream_get_stream(
+                    return base_stream_get_stream(
                         stream_self,
                         requester=requester,
                         preferred_profile_id=preferred_profile_id,
@@ -954,8 +1125,9 @@ class Plugin:
                         **kwargs,
                     )
 
-            patched_stream_get_stream._is_trimarr_patched = True
-            Stream.get_stream = patched_stream_get_stream
+            Stream.get_stream = _stamp_wrapper(
+                patched_stream_get_stream, self._hook_token, base_stream_get_stream
+            )
 
     def _hook_live_proxy_url_utils(self):
         url_utils = self._import_module("apps.proxy.live_proxy.url_utils")
@@ -964,6 +1136,7 @@ class Plugin:
 
         wrappers = {}
         orig_funcs = {}
+        base_funcs = {}
 
         for fn_name in (
             "pick_stream_m3u_profile_id",
@@ -973,17 +1146,16 @@ class Plugin:
             if not hasattr(url_utils, fn_name):
                 continue
             orig_attr = f"_trimarr_orig_{fn_name}"
-            if not hasattr(url_utils, orig_attr):
-                setattr(url_utils, orig_attr, getattr(url_utils, fn_name))
-
-            orig_fn = getattr(url_utils, orig_attr)
+            base_fn, orig_fn = _resolve_hook_base(url_utils, fn_name, orig_attr)
             orig_funcs[fn_name] = orig_fn
+            base_funcs[fn_name] = base_fn
 
             if fn_name == "get_alternate_streams":
 
-                @wraps(orig_fn)
-                def wrapped_get_alternate_streams(*args, _fn=orig_fn, **kwargs):
-                    if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                @wraps(base_fn)
+                def wrapped_get_alternate_streams(*args, _fn=base_fn, **kwargs):
+                    plugin = _get_active_plugin()
+                    if plugin is None or not plugin.is_enabled():
                         return _fn(*args, **kwargs)
                     with _profile_selection_context(source="live:get_alternate_streams"):
                         result = _fn(*args, **kwargs)
@@ -994,9 +1166,10 @@ class Plugin:
                 wrapped = wrapped_get_alternate_streams
             elif fn_name == "get_stream_info_for_switch":
 
-                @wraps(orig_fn)
-                def wrapped_get_stream_info_for_switch(*args, _fn=orig_fn, **kwargs):
-                    if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                @wraps(base_fn)
+                def wrapped_get_stream_info_for_switch(*args, _fn=base_fn, **kwargs):
+                    plugin = _get_active_plugin()
+                    if plugin is None or not plugin.is_enabled():
                         return _fn(*args, **kwargs)
                     channel_id = args[0] if len(args) >= 1 else kwargs.get("channel_id")
                     target_stream_id = (
@@ -1017,11 +1190,12 @@ class Plugin:
                 wrapped = wrapped_get_stream_info_for_switch
             elif fn_name == "pick_stream_m3u_profile_id":
 
-                @wraps(orig_fn)
+                @wraps(base_fn)
                 def wrapped_pick_stream_m3u_profile_id(
-                    stream, allowed_m3u_profiles=None, *args, _fn=orig_fn, **kwargs
+                    stream, allowed_m3u_profiles=None, *args, _fn=base_fn, **kwargs
                 ):
-                    if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                    plugin = _get_active_plugin()
+                    if plugin is None or not plugin.is_enabled():
                         return _fn(stream, allowed_m3u_profiles, *args, **kwargs)
                     account = getattr(stream, "m3u_account", None) if stream else None
                     if (
@@ -1029,7 +1203,7 @@ class Plugin:
                         and getattr(account, "is_active", False)
                         and hasattr(stream, "_scoped_preview_assignment_is_reusable")
                     ):
-                        redis_client = ACTIVE_PLUGIN._get_redis_client()
+                        redis_client = plugin._get_redis_client()
                         if redis_client is not None:
                             try:
                                 if allowed_m3u_profiles is not None:
@@ -1061,12 +1235,12 @@ class Plugin:
                                     ) and stream._scoped_preview_assignment_is_reusable(
                                         redis_client, prof.id
                                     ):
-                                        ACTIVE_PLUGIN._log_detail(
+                                        plugin._log_detail(
                                             "[live:pick_stream_m3u_profile_id] %s: reusing active preview on %s.",
-                                            ACTIVE_PLUGIN._describe_account(
+                                            plugin._describe_account(
                                                 account, preview_candidates
                                             ),
-                                            ACTIVE_PLUGIN._profile_label(prof),
+                                            plugin._profile_label(prof),
                                         )
                                         return prof.id
                             except Exception:
@@ -1084,16 +1258,17 @@ class Plugin:
 
                     @wraps(fn)
                     def wrapped_fn(*args, **kwargs):
-                        if not ACTIVE_PLUGIN or not ACTIVE_PLUGIN.is_enabled():
+                        plugin = _get_active_plugin()
+                        if plugin is None or not plugin.is_enabled():
                             return fn(*args, **kwargs)
                         with _profile_selection_context(source=src):
                             return fn(*args, **kwargs)
 
                     return wrapped_fn
 
-                wrapped = _make_wrapper(fn_name, orig_fn)
+                wrapped = _make_wrapper(fn_name, base_fn)
 
-            wrapped._is_trimarr_patched = True
+            _stamp_wrapper(wrapped, self._hook_token, base_fn)
             wrappers[fn_name] = wrapped
             setattr(url_utils, fn_name, wrapped)
 
@@ -1107,7 +1282,12 @@ class Plugin:
                     continue
                 cur = getattr(mod, fn_name)
                 orig_fn = orig_funcs[fn_name]
-                if cur is orig_fn or getattr(cur, "_is_trimarr_patched", False):
+                base_fn = base_funcs[fn_name]
+                if (
+                    cur is orig_fn
+                    or cur is base_fn
+                    or getattr(cur, "_is_trimarr_patched", False)
+                ):
                     orig_attr = f"_trimarr_orig_{fn_name}"
                     if not hasattr(mod, orig_attr):
                         setattr(mod, orig_attr, orig_fn)
@@ -1118,35 +1298,35 @@ class Plugin:
         if vod_views is None or not hasattr(vod_views, "_get_m3u_profile"):
             return
 
-        if not hasattr(vod_views, "_trimarr_orig_get_m3u_profile"):
-            vod_views._trimarr_orig_get_m3u_profile = vod_views._get_m3u_profile
+        base_get_m3u_profile, _orig_get_m3u_profile = _resolve_hook_base(
+            vod_views, "_get_m3u_profile", "_trimarr_orig_get_m3u_profile"
+        )
 
-        orig_get_m3u_profile = vod_views._trimarr_orig_get_m3u_profile
-
-        @wraps(orig_get_m3u_profile)
+        @wraps(base_get_m3u_profile)
         def patched_get_m3u_profile(
             m3u_account, profile_id, session_id=None, restrict_to_profile_ids=None
         ):
+            plugin = _get_active_plugin()
             if (
-                not ACTIVE_PLUGIN
-                or not ACTIVE_PLUGIN.is_enabled()
+                plugin is None
+                or not plugin.is_enabled()
                 or profile_id is not None
                 or m3u_account is None
             ):
-                return orig_get_m3u_profile(
+                return base_get_m3u_profile(
                     m3u_account,
                     profile_id,
                     session_id=session_id,
                     restrict_to_profile_ids=restrict_to_profile_ids,
                 )
 
-            redis_client = ACTIVE_PLUGIN._get_redis_client()
+            redis_client = plugin._get_redis_client()
             if redis_client is None:
-                ACTIVE_PLUGIN._log_warning(
+                plugin._log_warning(
                     "[vod] %s: Redis unavailable, falling back to Dispatcharr profile selection.",
-                    ACTIVE_PLUGIN._describe_account(m3u_account),
+                    plugin._describe_account(m3u_account),
                 )
-                return orig_get_m3u_profile(
+                return base_get_m3u_profile(
                     m3u_account,
                     profile_id,
                     session_id=session_id,
@@ -1188,21 +1368,21 @@ class Plugin:
                             except (TypeError, ValueError):
                                 sticky_pid_int = None
                             if sticky_pid_int in candidate_ids:
-                                ACTIVE_PLUGIN._log_detail(
+                                plugin._log_detail(
                                     "[vod] %s: preserving sticky session '%s' on profile id=%s.",
-                                    ACTIVE_PLUGIN._describe_account(m3u_account),
+                                    plugin._describe_account(m3u_account),
                                     session_id,
                                     sticky_pid_int,
                                 )
-                                return orig_get_m3u_profile(
+                                return base_get_m3u_profile(
                                     m3u_account,
                                     profile_id,
                                     session_id=session_id,
                                     restrict_to_profile_ids=restrict_to_profile_ids,
                                 )
-                            ACTIVE_PLUGIN._log_detail(
+                            plugin._log_detail(
                                 "[vod] %s: sticky session '%s' profile id=%s unavailable/disallowed, reselecting least-used.",
-                                ACTIVE_PLUGIN._describe_account(m3u_account),
+                                plugin._describe_account(m3u_account),
                                 session_id,
                                 sticky_pid,
                             )
@@ -1212,40 +1392,40 @@ class Plugin:
                 has_default = any(getattr(p, "is_default", False) for p in candidates)
                 if not has_default and restrict_to_profile_ids is None:
                     # Match Dispatcharr's requirement that unrestricted accounts have a default profile
-                    ACTIVE_PLUGIN._log_detail(
+                    plugin._log_detail(
                         "[vod] %s: no active default profile found, passthrough.",
-                        ACTIVE_PLUGIN._describe_account(m3u_account),
+                        plugin._describe_account(m3u_account),
                     )
-                    return orig_get_m3u_profile(
+                    return base_get_m3u_profile(
                         m3u_account,
                         profile_id,
                         session_id=session_id,
                         restrict_to_profile_ids=restrict_to_profile_ids,
                     )
 
-                config, _db_available = ACTIVE_PLUGIN._lookup_plugin_config()
-                load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(candidates, redis_client)
-                sorted_candidates = ACTIVE_PLUGIN.sort_profiles_least_used(
+                config, _db_available = plugin._lookup_plugin_config()
+                load_snapshot = plugin._snapshot_profile_loads(candidates, redis_client)
+                sorted_candidates = plugin.sort_profiles_least_used(
                     candidates,
                     redis_client,
                     _config=config,
                     _load_snapshot=load_snapshot,
                 )
                 for candidate in sorted_candidates:
-                    _prof_c, _cred_c, _count, has_cap = ACTIVE_PLUGIN._get_snapshot_entry(
+                    _prof_c, _cred_c, _count, has_cap = plugin._get_snapshot_entry(
                         candidate, load_snapshot, redis_client
                     )
                     if has_cap:
                         # Restrict strictly to this candidate so a capacity race returns None
                         # instead of falling through linearly to Dispatcharr's default_profile.
-                        result = orig_get_m3u_profile(
+                        result = base_get_m3u_profile(
                             m3u_account,
                             candidate.id,
                             session_id=None,
                             restrict_to_profile_ids=[candidate.id],
                         )
                         if result and result[0]:
-                            ACTIVE_PLUGIN._log_selection_decision(
+                            plugin._log_selection_decision(
                                 source="vod",
                                 candidates_before=candidates,
                                 sorted_active=sorted_candidates,
@@ -1260,7 +1440,7 @@ class Plugin:
                             return result
 
                 if sorted_candidates:
-                    ACTIVE_PLUGIN._log_selection_decision(
+                    plugin._log_selection_decision(
                         source="vod",
                         candidates_before=candidates,
                         sorted_active=sorted_candidates,
@@ -1273,43 +1453,44 @@ class Plugin:
                         _load_snapshot=load_snapshot,
                     )
             except Exception as exc:
-                ACTIVE_PLUGIN._log_warning(
+                plugin._log_warning(
                     "[vod] Error selecting least-used VOD profile, falling back: %s", exc
                 )
 
-            return orig_get_m3u_profile(
+            return base_get_m3u_profile(
                 m3u_account,
                 profile_id,
                 session_id=session_id,
                 restrict_to_profile_ids=restrict_to_profile_ids,
             )
 
-        patched_get_m3u_profile._is_trimarr_patched = True
-        vod_views._get_m3u_profile = patched_get_m3u_profile
+        vod_views._get_m3u_profile = _stamp_wrapper(
+            patched_get_m3u_profile, self._hook_token, base_get_m3u_profile
+        )
 
     def _hook_timeshift_views(self):
         ts_views = self._import_module("apps.timeshift.views")
         if ts_views is None or not hasattr(ts_views, "_prepare_catchup_stream_attempt"):
             return
 
-        if not hasattr(ts_views, "_trimarr_orig_prepare_catchup_stream_attempt"):
-            ts_views._trimarr_orig_prepare_catchup_stream_attempt = (
-                ts_views._prepare_catchup_stream_attempt
-            )
+        base_prepare, _orig_prepare = _resolve_hook_base(
+            ts_views,
+            "_prepare_catchup_stream_attempt",
+            "_trimarr_orig_prepare_catchup_stream_attempt",
+        )
 
-        orig_prepare = ts_views._trimarr_orig_prepare_catchup_stream_attempt
-
-        @wraps(orig_prepare)
+        @wraps(base_prepare)
         def patched_prepare_catchup_stream_attempt(
             catchup_stream, *, timestamp, redis_client, reserve=True, profile=None
         ):
+            plugin = _get_active_plugin()
             if (
-                not ACTIVE_PLUGIN
-                or not ACTIVE_PLUGIN.is_enabled()
+                plugin is None
+                or not plugin.is_enabled()
                 or profile is not None
                 or redis_client is None
             ):
-                return orig_prepare(
+                return base_prepare(
                     catchup_stream,
                     timestamp=timestamp,
                     redis_client=redis_client,
@@ -1319,7 +1500,7 @@ class Plugin:
 
             m3u_account = getattr(catchup_stream, "m3u_account", None)
             if m3u_account is None or getattr(m3u_account, "account_type", None) != "XC":
-                return orig_prepare(
+                return base_prepare(
                     catchup_stream,
                     timestamp=timestamp,
                     redis_client=redis_client,
@@ -1331,7 +1512,7 @@ class Plugin:
                 hasattr(catchup_stream, "custom_properties")
                 and (catchup_stream.custom_properties or {}).get("stream_id") is None
             ):
-                return orig_prepare(
+                return base_prepare(
                     catchup_stream,
                     timestamp=timestamp,
                     redis_client=redis_client,
@@ -1345,11 +1526,11 @@ class Plugin:
                     (p for p in m3u_profiles if getattr(p, "is_default", False)), None
                 )
                 if default_profile is None:
-                    ACTIVE_PLUGIN._log_detail(
+                    plugin._log_detail(
                         "[timeshift] %s: no active default profile found, passthrough.",
-                        ACTIVE_PLUGIN._describe_account(m3u_account),
+                        plugin._describe_account(m3u_account),
                     )
-                    return orig_prepare(
+                    return base_prepare(
                         catchup_stream,
                         timestamp=timestamp,
                         redis_client=redis_client,
@@ -1357,9 +1538,9 @@ class Plugin:
                         profile=profile,
                     )
 
-                config, _db_available = ACTIVE_PLUGIN._lookup_plugin_config()
-                load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(m3u_profiles, redis_client)
-                sorted_profiles = ACTIVE_PLUGIN.sort_profiles_least_used(
+                config, _db_available = plugin._lookup_plugin_config()
+                load_snapshot = plugin._snapshot_profile_loads(m3u_profiles, redis_client)
+                sorted_profiles = plugin.sort_profiles_least_used(
                     m3u_profiles,
                     redis_client,
                     _config=config,
@@ -1367,7 +1548,7 @@ class Plugin:
                 )
                 any_capacity_blocked = False
                 for candidate in sorted_profiles:
-                    target, capacity_blocked = orig_prepare(
+                    target, capacity_blocked = base_prepare(
                         catchup_stream,
                         timestamp=timestamp,
                         redis_client=redis_client,
@@ -1376,7 +1557,7 @@ class Plugin:
                     )
                     if target is not None:
                         if len(sorted_profiles) > 1:
-                            ACTIVE_PLUGIN._log_selection_decision(
+                            plugin._log_selection_decision(
                                 source="timeshift",
                                 candidates_before=m3u_profiles,
                                 sorted_active=sorted_profiles,
@@ -1393,7 +1574,7 @@ class Plugin:
                         any_capacity_blocked = True
 
                 if sorted_profiles:
-                    ACTIVE_PLUGIN._log_selection_decision(
+                    plugin._log_selection_decision(
                         source="timeshift",
                         candidates_before=m3u_profiles,
                         sorted_active=sorted_profiles,
@@ -1407,11 +1588,11 @@ class Plugin:
                     )
                 return None, any_capacity_blocked
             except Exception as exc:
-                ACTIVE_PLUGIN._log_warning(
+                plugin._log_warning(
                     "[timeshift] Error in timeshift least-used profile walk, falling back: %s",
                     exc,
                 )
-                return orig_prepare(
+                return base_prepare(
                     catchup_stream,
                     timestamp=timestamp,
                     redis_client=redis_client,
@@ -1419,56 +1600,57 @@ class Plugin:
                     profile=profile,
                 )
 
-        patched_prepare_catchup_stream_attempt._is_trimarr_patched = True
-        ts_views._prepare_catchup_stream_attempt = patched_prepare_catchup_stream_attempt
+        ts_views._prepare_catchup_stream_attempt = _stamp_wrapper(
+            patched_prepare_catchup_stream_attempt, self._hook_token, base_prepare
+        )
 
     def _hook_m3u_utils(self):
         m3u_utils = self._import_module("apps.m3u.utils")
         if m3u_utils is None or not hasattr(m3u_utils, "get_allowed_m3u_profiles"):
             return
 
-        if not hasattr(m3u_utils, "_trimarr_orig_get_allowed_m3u_profiles"):
-            m3u_utils._trimarr_orig_get_allowed_m3u_profiles = (
-                m3u_utils.get_allowed_m3u_profiles
-            )
+        base_get_allowed, _orig_get_allowed = _resolve_hook_base(
+            m3u_utils,
+            "get_allowed_m3u_profiles",
+            "_trimarr_orig_get_allowed_m3u_profiles",
+        )
 
-        orig_get_allowed = m3u_utils._trimarr_orig_get_allowed_m3u_profiles
-
-        @wraps(orig_get_allowed)
+        @wraps(base_get_allowed)
         def patched_get_allowed_m3u_profiles(user):
+            plugin = _get_active_plugin()
             with _pause_selection_context():
-                profiles_by_account = orig_get_allowed(user)
+                profiles_by_account = base_get_allowed(user)
                 if (
-                    not ACTIVE_PLUGIN
+                    plugin is None
                     or not isinstance(profiles_by_account, dict)
                     or not profiles_by_account
                 ):
                     return profiles_by_account
 
-                config, db_available = ACTIVE_PLUGIN._lookup_plugin_config()
-                if not ACTIVE_PLUGIN.is_enabled(_config=config, _db_available=db_available):
+                config, db_available = plugin._lookup_plugin_config()
+                if not plugin.is_enabled(_config=config, _db_available=db_available):
                     return profiles_by_account
 
                 try:
-                    redis_client = ACTIVE_PLUGIN._get_redis_client()
+                    redis_client = plugin._get_redis_client()
                     if redis_client is None:
-                        ACTIVE_PLUGIN._log_warning(
+                        plugin._log_warning(
                             "[allowlist] Redis unavailable, keeping Dispatcharr profile allowlist order."
                         )
                     else:
                         for account_id, prof_list in list(profiles_by_account.items()):
                             if len(prof_list) > 1:
-                                load_snapshot = ACTIVE_PLUGIN._snapshot_profile_loads(
+                                load_snapshot = plugin._snapshot_profile_loads(
                                     prof_list, redis_client
                                 )
-                                sorted_list = ACTIVE_PLUGIN.sort_profiles_least_used(
+                                sorted_list = plugin.sort_profiles_least_used(
                                     prof_list,
                                     redis_client,
                                     _config=config,
                                     _load_snapshot=load_snapshot,
                                 )
                                 profiles_by_account[account_id] = sorted_list
-                                ACTIVE_PLUGIN._log_selection_decision(
+                                plugin._log_selection_decision(
                                     source="allowlist",
                                     candidates_before=prof_list,
                                     sorted_active=sorted_list,
@@ -1478,109 +1660,29 @@ class Plugin:
                                     _load_snapshot=load_snapshot,
                                 )
                 except Exception as exc:
-                    ACTIVE_PLUGIN._log_warning(
+                    plugin._log_warning(
                         "[allowlist] Error sorting allowed M3U profiles, keeping default order: %s",
                         exc,
                     )
 
                 return profiles_by_account
 
-        patched_get_allowed_m3u_profiles._is_trimarr_patched = True
-        m3u_utils.get_allowed_m3u_profiles = patched_get_allowed_m3u_profiles
+        m3u_utils.get_allowed_m3u_profiles = _stamp_wrapper(
+            patched_get_allowed_m3u_profiles, self._hook_token, base_get_allowed
+        )
 
     def stop(self, context=None):
         """
         Called by Dispatcharr's PluginManager when the plugin is disabled, reloaded, or deleted.
-        Restores all original Dispatcharr functions/methods and clears ACTIVE_PLUGIN.
+        Restores all Dispatcharr functions/methods owned by this generation and clears the active ref.
         """
-        global ACTIVE_PLUGIN
+        global _ACTIVE_PLUGIN_REF
 
-        qs_mod = sys.modules.get("django.db.models.query")
-        if qs_mod is not None and hasattr(qs_mod, "QuerySet"):
-            QuerySet = qs_mod.QuerySet
-            if hasattr(QuerySet, "_trimarr_orig_iter") and getattr(
-                getattr(QuerySet, "__iter__", None), "_is_trimarr_patched", False
-            ):
-                QuerySet.__iter__ = QuerySet._trimarr_orig_iter
+        finalizer = getattr(self, "_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
 
-        channels_mod = sys.modules.get("apps.channels.models")
-        if channels_mod is not None:
-            Channel = getattr(channels_mod, "Channel", None)
-            if (
-                Channel is not None
-                and hasattr(Channel, "_trimarr_orig_get_stream")
-                and getattr(getattr(Channel, "get_stream", None), "_is_trimarr_patched", False)
-            ):
-                Channel.get_stream = Channel._trimarr_orig_get_stream
-            Stream = getattr(channels_mod, "Stream", None)
-            if (
-                Stream is not None
-                and hasattr(Stream, "_trimarr_orig_get_stream")
-                and getattr(getattr(Stream, "get_stream", None), "_is_trimarr_patched", False)
-            ):
-                Stream.get_stream = Stream._trimarr_orig_get_stream
-
-        url_utils = sys.modules.get("apps.proxy.live_proxy.url_utils")
-        if url_utils is not None:
-            for fn_name in (
-                "pick_stream_m3u_profile_id",
-                "get_stream_info_for_switch",
-                "get_alternate_streams",
-            ):
-                orig_attr = f"_trimarr_orig_{fn_name}"
-                if hasattr(url_utils, orig_attr) and getattr(
-                    getattr(url_utils, fn_name, None), "_is_trimarr_patched", False
-                ):
-                    setattr(url_utils, fn_name, getattr(url_utils, orig_attr))
-
-        for mod_path, fn_names in _LIVE_PROXY_CONSUMER_BINDINGS:
-            mod = sys.modules.get(mod_path)
-            if mod is None:
-                continue
-            for fn_name in fn_names:
-                orig_attr = f"_trimarr_orig_{fn_name}"
-                if hasattr(mod, orig_attr) and getattr(
-                    getattr(mod, fn_name, None), "_is_trimarr_patched", False
-                ):
-                    setattr(mod, fn_name, getattr(mod, orig_attr))
-
-        vod_views = sys.modules.get("apps.proxy.vod_proxy.views")
-        if (
-            vod_views is not None
-            and hasattr(vod_views, "_trimarr_orig_get_m3u_profile")
-            and getattr(
-                getattr(vod_views, "_get_m3u_profile", None), "_is_trimarr_patched", False
-            )
-        ):
-            vod_views._get_m3u_profile = vod_views._trimarr_orig_get_m3u_profile
-
-        ts_views = sys.modules.get("apps.timeshift.views")
-        if (
-            ts_views is not None
-            and hasattr(ts_views, "_trimarr_orig_prepare_catchup_stream_attempt")
-            and getattr(
-                getattr(ts_views, "_prepare_catchup_stream_attempt", None),
-                "_is_trimarr_patched",
-                False,
-            )
-        ):
-            ts_views._prepare_catchup_stream_attempt = (
-                ts_views._trimarr_orig_prepare_catchup_stream_attempt
-            )
-
-        m3u_utils = sys.modules.get("apps.m3u.utils")
-        if (
-            m3u_utils is not None
-            and hasattr(m3u_utils, "_trimarr_orig_get_allowed_m3u_profiles")
-            and getattr(
-                getattr(m3u_utils, "get_allowed_m3u_profiles", None),
-                "_is_trimarr_patched",
-                False,
-            )
-        ):
-            m3u_utils.get_allowed_m3u_profiles = (
-                m3u_utils._trimarr_orig_get_allowed_m3u_profiles
-            )
+        _unhook_for_token(self._hook_token)
 
         ctx_settings = context.get("settings") if isinstance(context, dict) else None
         raw_lvl = (
@@ -1588,6 +1690,10 @@ class Plugin:
             if isinstance(ctx_settings, dict)
             else self._cached_settings.get("log_level")
         )
+        if raw_lvl is None:
+            stop_state = getattr(self, "_stop_state", None)
+            if isinstance(stop_state, dict):
+                raw_lvl = stop_state.get("log_level")
         stop_log_level = str(raw_lvl or "standard").strip().lower()
         if stop_log_level not in VALID_LOG_LEVELS:
             stop_log_level = "standard"
@@ -1600,8 +1706,11 @@ class Plugin:
             act_logger=(context or {}).get("logger") if isinstance(context, dict) else None,
         )
 
-        if ACTIVE_PLUGIN is self:
-            ACTIVE_PLUGIN = None
+        if _get_active_plugin() is self:
+            _ACTIVE_PLUGIN_REF = None
+
+    def _is_owned_hook(self, fn) -> bool:
+        return fn is not None and getattr(fn, "_trimarr_hook_token", None) is self._hook_token
 
     def _get_hook_states(self) -> dict:
         states = {}
@@ -1610,31 +1719,23 @@ class Plugin:
         states["queryset_iter"] = bool(
             qs_mod is not None
             and hasattr(qs_mod, "QuerySet")
-            and getattr(qs_mod.QuerySet.__iter__, "_is_trimarr_patched", False)
+            and self._is_owned_hook(getattr(qs_mod.QuerySet, "__iter__", None))
         )
 
         channels_mod = sys.modules.get("apps.channels.models")
         states["channels"] = bool(
             channels_mod is not None
             and hasattr(channels_mod, "Channel")
-            and getattr(
-                getattr(channels_mod.Channel, "get_stream", None),
-                "_is_trimarr_patched",
-                False,
-            )
+            and self._is_owned_hook(getattr(channels_mod.Channel, "get_stream", None))
             and hasattr(channels_mod, "Stream")
-            and getattr(
-                getattr(channels_mod.Stream, "get_stream", None),
-                "_is_trimarr_patched",
-                False,
-            )
+            and self._is_owned_hook(getattr(channels_mod.Stream, "get_stream", None))
         )
 
         url_utils = sys.modules.get("apps.proxy.live_proxy.url_utils")
         live_proxy_ok = bool(
             url_utils is not None
             and all(
-                getattr(getattr(url_utils, fn_name, None), "_is_trimarr_patched", False)
+                self._is_owned_hook(getattr(url_utils, fn_name, None))
                 for fn_name in (
                     "pick_stream_m3u_profile_id",
                     "get_stream_info_for_switch",
@@ -1648,8 +1749,8 @@ class Plugin:
                 if mod is None:
                     continue
                 for fn_name in fn_names:
-                    if hasattr(mod, fn_name) and not getattr(
-                        getattr(mod, fn_name, None), "_is_trimarr_patched", False
+                    if hasattr(mod, fn_name) and not self._is_owned_hook(
+                        getattr(mod, fn_name, None)
                     ):
                         live_proxy_ok = False
                         break
@@ -1661,15 +1762,15 @@ class Plugin:
         states["vod_proxy"] = bool(
             vod_views is not None
             and hasattr(vod_views, "_get_m3u_profile")
-            and getattr(vod_views._get_m3u_profile, "_is_trimarr_patched", False)
+            and self._is_owned_hook(getattr(vod_views, "_get_m3u_profile", None))
         )
 
         ts_views = sys.modules.get("apps.timeshift.views")
         states["timeshift"] = bool(
             ts_views is not None
             and hasattr(ts_views, "_prepare_catchup_stream_attempt")
-            and getattr(
-                ts_views._prepare_catchup_stream_attempt, "_is_trimarr_patched", False
+            and self._is_owned_hook(
+                getattr(ts_views, "_prepare_catchup_stream_attempt", None)
             )
         )
 
@@ -1677,7 +1778,9 @@ class Plugin:
         states["m3u_utils"] = bool(
             m3u_utils is not None
             and hasattr(m3u_utils, "get_allowed_m3u_profiles")
-            and getattr(m3u_utils.get_allowed_m3u_profiles, "_is_trimarr_patched", False)
+            and self._is_owned_hook(
+                getattr(m3u_utils, "get_allowed_m3u_profiles", None)
+            )
         )
 
         return states
@@ -1689,6 +1792,13 @@ class Plugin:
         act_logger = (context or {}).get("logger") or logger
         if context and isinstance(context.get("settings"), dict):
             self._cached_settings.update(context["settings"])
+            ctx_lvl = context["settings"].get("log_level")
+            if ctx_lvl is not None:
+                norm_lvl = str(ctx_lvl).strip().lower()
+                if norm_lvl in VALID_LOG_LEVELS and isinstance(
+                    getattr(self, "_stop_state", None), dict
+                ):
+                    self._stop_state["log_level"] = norm_lvl
 
         if action == "status_check":
             hook_states = self._get_hook_states()
@@ -1716,8 +1826,9 @@ class Plugin:
                 f"{k}={'ok' if v else 'unhooked'}" for k, v in hook_states.items()
             )
             self._log_lifecycle(
-                "Action status_check: status=%s, enabled=%s, all_hooked=%s, tie_breaker=%s, log_level=%s",
+                "Action status_check: status=%s, version=%s, enabled=%s, all_hooked=%s, tie_breaker=%s, log_level=%s",
                 result_status,
+                self.version,
                 enabled,
                 all_hooked,
                 tie_breaker,
@@ -1727,13 +1838,14 @@ class Plugin:
             )
             return {
                 "status": result_status,
+                "version": self.version,
                 "is_enabled": enabled,
                 "is_hooked": all_hooked,
                 "hook_states": hook_states,
                 "tie_breaker": tie_breaker,
                 "log_level": log_level,
                 "message": (
-                    f"Trimarr is {state_label} "
+                    f"Trimarr v{self.version} is {state_label} "
                     f"(tie_breaker={tie_breaker}, log_level={log_level}). "
                     f"Hooks (executing Celery worker): [{hook_summary}]"
                 ),

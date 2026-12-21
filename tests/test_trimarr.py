@@ -1,4 +1,6 @@
 import ast
+import gc
+import importlib.util
 import json
 import os
 import sys
@@ -1221,6 +1223,422 @@ class TestTrimarrPlugin(unittest.TestCase):
 
         pos, kwonly, _ = find_signature("apps/m3u/utils.py", "get_allowed_m3u_profiles")
         self.assertEqual(pos, ["user"])
+
+        # Verify proxy_internals does not require a Dispatcharr restart
+        cap_path = os.path.join(dispatcharr_root, "apps/plugins/capabilities.py")
+        with open(cap_path, "r", encoding="utf-8") as fh:
+            cap_tree = ast.parse(fh.read(), filename=cap_path)
+        known_caps_node = None
+        for node in cap_tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.target.id == "KNOWN_CAPABILITIES":
+                    known_caps_node = node.value
+                    break
+            elif isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "KNOWN_CAPABILITIES" for t in node.targets):
+                    known_caps_node = node.value
+                    break
+        self.assertIsNotNone(known_caps_node, "KNOWN_CAPABILITIES not found in capabilities.py")
+        known_caps = ast.literal_eval(known_caps_node)
+        self.assertIn("proxy_internals", known_caps)
+        self.assertIs(known_caps["proxy_internals"].get("requires_restart"), False)
+
+        # Verify every top-level url_utils consumer import is covered by _LIVE_PROXY_CONSUMER_BINDINGS
+        hooked_url_utils_fns = {
+            "pick_stream_m3u_profile_id",
+            "get_stream_info_for_switch",
+            "get_alternate_streams",
+        }
+        bindings_map = {
+            mod_path: set(fn_names)
+            for mod_path, fn_names in self.plugin_mod._LIVE_PROXY_CONSUMER_BINDINGS
+        }
+        consumer_files = (
+            ("apps.proxy.live_proxy.input.manager", "apps/proxy/live_proxy/input/manager.py"),
+            ("apps.proxy.live_proxy.views", "apps/proxy/live_proxy/views.py"),
+            (
+                "apps.proxy.live_proxy.services.channel_service",
+                "apps/proxy/live_proxy/services/channel_service.py",
+            ),
+        )
+        for mod_path, rel_path in consumer_files:
+            full_path = os.path.join(dispatcharr_root, rel_path)
+            with open(full_path, "r", encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=full_path)
+            imported = set()
+            for node in tree.body:
+                if isinstance(node, ast.ImportFrom) and node.module == "url_utils" and node.level in (1, 2):
+                    for alias in node.names:
+                        if alias.name in hooked_url_utils_fns:
+                            imported.add(alias.name)
+            self.assertTrue(
+                imported.issubset(bindings_map.get(mod_path, set())),
+                f"Unhooked top-level url_utils imports in {rel_path}: {imported - bindings_map.get(mod_path, set())}",
+            )
+
+        # Verify _select_catchup_redirect_url exists in timeshift views
+        ts_path = os.path.join(dispatcharr_root, "apps/timeshift/views.py")
+        with open(ts_path, "r", encoding="utf-8") as fh:
+            ts_tree = ast.parse(fh.read(), filename=ts_path)
+        self.assertTrue(
+            any(
+                isinstance(n, ast.FunctionDef) and n.name == "_select_catchup_redirect_url"
+                for n in ts_tree.body
+            ),
+            "_select_catchup_redirect_url not found in apps/timeshift/views.py",
+        )
+
+    def test_sibling_worker_unload_auto_restores_hooks_without_stop(self):
+        """Dropping Plugin from registry (no stop() called) auto-restores all hooks and stops DB queries."""
+        self.plugin.stop(context={"reason": "reset"})
+        self.plugin = None
+
+        qs_cls = sys.modules["django.db.models.query"].QuerySet
+        channels_mod = sys.modules["apps.channels.models"]
+        url_utils = sys.modules["apps.proxy.live_proxy.url_utils"]
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        ts_views = sys.modules["apps.timeshift.views"]
+        m3u_utils = sys.modules["apps.m3u.utils"]
+
+        orig_iter = qs_cls.__iter__
+        orig_ch_gs = channels_mod.Channel.get_stream
+        orig_st_gs = channels_mod.Stream.get_stream
+        orig_pick = url_utils.pick_stream_m3u_profile_id
+        orig_switch = url_utils.get_stream_info_for_switch
+        orig_alts = url_utils.get_alternate_streams
+        orig_vod = vod_views._get_m3u_profile
+        orig_ts = ts_views._prepare_catchup_stream_attempt
+        orig_allowed = m3u_utils.get_allowed_m3u_profiles
+
+        class FakePluginConfigModel:
+            pass
+
+        filter_calls = []
+        mock_models = types.ModuleType("apps.plugins.models")
+        mock_plugin_config_cls = MagicMock()
+
+        def count_filter(**kw):
+            filter_calls.append(kw)
+            return FakeProfileQuerySet([], model=FakePluginConfigModel)
+
+        mock_plugin_config_cls.objects.filter.side_effect = count_filter
+        mock_models.PluginConfig = mock_plugin_config_cls
+        sys.modules["apps.plugins.models"] = mock_models
+
+        # Simulate PluginManager._registry as the sole strong owner
+        registry = {"trimarr": self.plugin_mod.Plugin()}
+        # Simulate late-imported consumer module binding directly to patched url_utils
+        late_views = types.ModuleType("apps.proxy.live_proxy.views")
+        late_views.get_stream_info_for_switch = url_utils.get_stream_info_for_switch
+        late_views.pick_stream_m3u_profile_id = url_utils.pick_stream_m3u_profile_id
+        sys.modules["apps.proxy.live_proxy.views"] = late_views
+
+        self.assertTrue(getattr(qs_cls.__iter__, "_is_trimarr_patched", False))
+        self.assertTrue(getattr(late_views.get_stream_info_for_switch, "_is_trimarr_patched", False))
+
+        # Unload without calling stop()
+        registry.clear()
+        gc.collect()
+
+        self.assertIsNone(self.plugin_mod.ACTIVE_PLUGIN)
+        self.assertIs(qs_cls.__iter__, orig_iter)
+        self.assertIs(channels_mod.Channel.get_stream, orig_ch_gs)
+        self.assertIs(channels_mod.Stream.get_stream, orig_st_gs)
+        self.assertIs(url_utils.pick_stream_m3u_profile_id, orig_pick)
+        self.assertIs(url_utils.get_stream_info_for_switch, orig_switch)
+        self.assertIs(url_utils.get_alternate_streams, orig_alts)
+        self.assertIs(late_views.get_stream_info_for_switch, orig_switch)
+        self.assertIs(late_views.pick_stream_m3u_profile_id, orig_pick)
+        self.assertIs(vod_views._get_m3u_profile, orig_vod)
+        self.assertIs(ts_views._prepare_catchup_stream_attempt, orig_ts)
+        self.assertIs(m3u_utils.get_allowed_m3u_profiles, orig_allowed)
+
+        for fn in (
+            qs_cls.__iter__,
+            channels_mod.Channel.get_stream,
+            channels_mod.Stream.get_stream,
+            url_utils.pick_stream_m3u_profile_id,
+            url_utils.get_stream_info_for_switch,
+            url_utils.get_alternate_streams,
+            late_views.get_stream_info_for_switch,
+            late_views.pick_stream_m3u_profile_id,
+            vod_views._get_m3u_profile,
+            ts_views._prepare_catchup_stream_attempt,
+            m3u_utils.get_allowed_m3u_profiles,
+        ):
+            self.assertFalse(getattr(fn, "_is_trimarr_patched", False))
+
+        # Zero DB queries after unload, and linear default order restored
+        filter_calls.clear()
+        self.fake_redis.set("profile_connections:101", 0)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 0)
+
+        chan = channels_mod.Channel(self.account)
+        _, p1, _, _ = chan.get_stream()
+        _, p2, _, _ = chan.get_stream()
+        self.assertEqual([p1, p2], [101, 101])
+
+        # 101 is now at 2/3 while 102 and 103 are at 0/3; default linear order still picks 101
+        vod_prof, _ = vod_views._get_m3u_profile(self.account, None, session_id="s1")
+        self.assertEqual(vod_prof.id, 101)
+
+        catchup_stream = SimpleNamespace(
+            m3u_account=self.account, custom_properties={"stream_id": 99}
+        )
+        ts_target, _ = ts_views._prepare_catchup_stream_attempt(
+            catchup_stream, timestamp=1700000000, redis_client=self.fake_redis, reserve=False
+        )
+        self.assertEqual(ts_target.profile.id, 101)
+
+        allowed = m3u_utils.get_allowed_m3u_profiles(user=SimpleNamespace())
+        self.assertEqual([p.id for p in allowed[10]], [101, 102, 103])
+        self.assertEqual(filter_calls, [])
+
+    def test_late_imported_consumer_bindings_restored_on_stop(self):
+        """Consumer modules imported after Plugin.__init__() must still be restored on stop()."""
+        self.plugin.stop(context={"reason": "reset"})
+        for mod_path in (
+            "apps.proxy.live_proxy.views",
+            "apps.proxy.live_proxy.input.manager",
+            "apps.proxy.live_proxy.services.channel_service",
+        ):
+            sys.modules.pop(mod_path, None)
+
+        url_utils = sys.modules["apps.proxy.live_proxy.url_utils"]
+        orig_pick = url_utils.pick_stream_m3u_profile_id
+        orig_switch = url_utils.get_stream_info_for_switch
+        orig_alts = url_utils.get_alternate_streams
+
+        self.plugin = self.plugin_mod.Plugin()
+
+        # Simulate late imports binding directly to Trimarr's wrappers without _trimarr_orig_*
+        views_mod = types.ModuleType("apps.proxy.live_proxy.views")
+        views_mod.get_stream_info_for_switch = url_utils.get_stream_info_for_switch
+        views_mod.pick_stream_m3u_profile_id = url_utils.pick_stream_m3u_profile_id
+        mgr_mod = types.ModuleType("apps.proxy.live_proxy.input.manager")
+        mgr_mod.get_alternate_streams = url_utils.get_alternate_streams
+        mgr_mod.get_stream_info_for_switch = url_utils.get_stream_info_for_switch
+        svc_mod = types.ModuleType("apps.proxy.live_proxy.services.channel_service")
+        svc_mod.get_stream_info_for_switch = url_utils.get_stream_info_for_switch
+
+        sys.modules["apps.proxy.live_proxy.views"] = views_mod
+        sys.modules["apps.proxy.live_proxy.input.manager"] = mgr_mod
+        sys.modules["apps.proxy.live_proxy.services.channel_service"] = svc_mod
+
+        self.assertFalse(hasattr(views_mod, "_trimarr_orig_get_stream_info_for_switch"))
+        self.plugin.stop(context={"reason": "late_consumer_stop"})
+
+        self.assertIs(views_mod.get_stream_info_for_switch, orig_switch)
+        self.assertIs(views_mod.pick_stream_m3u_profile_id, orig_pick)
+        self.assertIs(mgr_mod.get_alternate_streams, orig_alts)
+        self.assertIs(mgr_mod.get_stream_info_for_switch, orig_switch)
+        self.assertIs(svc_mod.get_stream_info_for_switch, orig_switch)
+
+    def test_hot_update_across_reimported_modules_without_stop(self):
+        """Hot-reloading into a brand-new module object must hand off hooks cleanly without double-wrapping."""
+        self.plugin.stop(context={"reason": "reset"})
+        self.plugin = None
+
+        plugin_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugin.py"
+        )
+        old_mod_name = "_trimarr_hot_update_old"
+        new_mod_name = "_trimarr_hot_update_new"
+
+        qs_cls = sys.modules["django.db.models.query"].QuerySet
+        channels_mod = sys.modules["apps.channels.models"]
+        url_utils = sys.modules["apps.proxy.live_proxy.url_utils"]
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        ts_views = sys.modules["apps.timeshift.views"]
+        m3u_utils = sys.modules["apps.m3u.utils"]
+
+        orig_iter = qs_cls.__iter__
+        orig_ch_gs = channels_mod.Channel.get_stream
+        orig_st_gs = channels_mod.Stream.get_stream
+        orig_pick = url_utils.pick_stream_m3u_profile_id
+        orig_switch = url_utils.get_stream_info_for_switch
+        orig_alts = url_utils.get_alternate_streams
+        orig_vod = vod_views._get_m3u_profile
+        orig_ts = ts_views._prepare_catchup_stream_attempt
+        orig_allowed = m3u_utils.get_allowed_m3u_profiles
+
+        def load_fresh(mod_name):
+            spec = importlib.util.spec_from_file_location(mod_name, plugin_path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+        inst_new = None
+        try:
+            mod_old = load_fresh(old_mod_name)
+            inst_old = mod_old.Plugin()
+
+            # Simulate live_proxy consumer bound to old module
+            mgr_mod = types.ModuleType("apps.proxy.live_proxy.input.manager")
+            mgr_mod.get_alternate_streams = url_utils.get_alternate_streams
+            mgr_mod.get_stream_info_for_switch = url_utils.get_stream_info_for_switch
+            sys.modules["apps.proxy.live_proxy.input.manager"] = mgr_mod
+
+            # Load new module and instantiate without calling inst_old.stop()
+            mod_new = load_fresh(new_mod_name)
+            inst_new = mod_new.Plugin()
+
+            # No double-wrapping: _trimarr_prev_fn must be the true original Dispatcharr function
+            self.assertIs(qs_cls.__iter__._trimarr_prev_fn, orig_iter)
+            self.assertIs(channels_mod.Channel.get_stream._trimarr_prev_fn, orig_ch_gs)
+            self.assertIs(channels_mod.Stream.get_stream._trimarr_prev_fn, orig_st_gs)
+            self.assertIs(url_utils.pick_stream_m3u_profile_id._trimarr_prev_fn, orig_pick)
+            self.assertIs(url_utils.get_stream_info_for_switch._trimarr_prev_fn, orig_switch)
+            self.assertIs(url_utils.get_alternate_streams._trimarr_prev_fn, orig_alts)
+            self.assertIs(vod_views._get_m3u_profile._trimarr_prev_fn, orig_vod)
+            self.assertIs(ts_views._prepare_catchup_stream_attempt._trimarr_prev_fn, orig_ts)
+            self.assertIs(m3u_utils.get_allowed_m3u_profiles._trimarr_prev_fn, orig_allowed)
+
+            status = inst_new.run("status_check", {}, {})
+            self.assertEqual(status["status"], "ok")
+            self.assertEqual(status["version"], inst_new.version)
+            self.assertTrue(status["is_hooked"])
+
+            # Drop old instance and module -> old finalizer must NOT touch new hooks
+            del inst_old, mod_old
+            sys.modules.pop(old_mod_name, None)
+            gc.collect()
+
+            status_after = inst_new.run("status_check", {}, {})
+            self.assertEqual(status_after["status"], "ok")
+            self.assertTrue(status_after["is_hooked"])
+
+            # End-to-end balancing still works across all subsystems
+            self.fake_redis.set("profile_connections:101", 2)
+            self.fake_redis.set("profile_connections:102", 0)
+            self.fake_redis.set("profile_connections:103", 1)
+
+            chan = channels_mod.Channel(self.account)
+            _, live_pid, _, _ = chan.get_stream()
+            self.assertEqual(live_pid, 102)
+
+            # After reserving 102 (counts: 101=2, 102=1, 103=1), bump 102 so 103 is strictly least-used
+            self.fake_redis.set("profile_connections:102", 2)
+            self.fake_redis.set("profile_connections:103", 0)
+            vod_prof, _ = vod_views._get_m3u_profile(self.account, None, session_id="hot-sess")
+            self.assertEqual(vod_prof.id, 103)
+
+            catchup_stream = SimpleNamespace(
+                m3u_account=self.account, custom_properties={"stream_id": 7}
+            )
+            ts_target, _ = ts_views._prepare_catchup_stream_attempt(
+                catchup_stream, timestamp=1700000000, redis_client=self.fake_redis, reserve=False
+            )
+            self.assertEqual(ts_target.profile.id, 103)
+
+            allowed = m3u_utils.get_allowed_m3u_profiles(user=SimpleNamespace())
+            self.assertEqual([p.id for p in allowed[10]], [103, 101, 102])
+
+            inst_new.stop(context={"reason": "hot_update_done"})
+            inst_new = None
+            self.assertIs(qs_cls.__iter__, orig_iter)
+            self.assertIs(channels_mod.Channel.get_stream, orig_ch_gs)
+            self.assertIs(channels_mod.Stream.get_stream, orig_st_gs)
+            self.assertIs(url_utils.pick_stream_m3u_profile_id, orig_pick)
+            self.assertIs(url_utils.get_stream_info_for_switch, orig_switch)
+            self.assertIs(url_utils.get_alternate_streams, orig_alts)
+            self.assertIs(mgr_mod.get_alternate_streams, orig_alts)
+            self.assertIs(mgr_mod.get_stream_info_for_switch, orig_switch)
+            self.assertIs(vod_views._get_m3u_profile, orig_vod)
+            self.assertIs(ts_views._prepare_catchup_stream_attempt, orig_ts)
+            self.assertIs(m3u_utils.get_allowed_m3u_profiles, orig_allowed)
+        finally:
+            if inst_new is not None:
+                inst_new.stop(context={"reason": "cleanup"})
+            sys.modules.pop(old_mod_name, None)
+            sys.modules.pop(new_mod_name, None)
+
+    def test_hot_upgrade_from_legacy_wrappers_and_third_party_stacking(self):
+        """Upgrading from legacy wrappers avoids double-wrapping, and third-party hooks are preserved."""
+        self.plugin.stop(context={"reason": "reset"})
+        self.plugin = None
+
+        channels_mod = sys.modules["apps.channels.models"]
+        orig_ch_gs = channels_mod.Channel.get_stream
+
+        # 1. Simulate legacy v1.2.1 wrapper (_is_trimarr_patched=True, no token/prev_fn)
+        def legacy_wrapper(ch_self, *args, **kwargs):
+            return orig_ch_gs(ch_self, *args, **kwargs)
+
+        legacy_wrapper._is_trimarr_patched = True
+        channels_mod.Channel._trimarr_orig_get_stream = orig_ch_gs
+        channels_mod.Channel.get_stream = legacy_wrapper
+
+        p1 = self.plugin_mod.Plugin()
+        self.assertIs(channels_mod.Channel.get_stream._trimarr_prev_fn, orig_ch_gs)
+
+        # 2. Stack a third-party wrapper on top of Trimarr's Channel.get_stream
+        prev_trimarr = channels_mod.Channel.get_stream
+        tp_calls = []
+
+        def third_party_wrapper(ch_self, *args, _prev=prev_trimarr, **kwargs):
+            tp_calls.append("called")
+            return _prev(ch_self, *args, **kwargs)
+
+        channels_mod.Channel.get_stream = third_party_wrapper
+
+        # Hot reload without p1.stop(): p2 must wrap third_party_wrapper
+        p2 = self.plugin_mod.Plugin()
+        self.assertIs(channels_mod.Channel.get_stream._trimarr_prev_fn, third_party_wrapper)
+
+        # Finalize p1: must not clobber p2 or third_party_wrapper
+        del p1
+        gc.collect()
+
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 1)
+
+        chan = channels_mod.Channel(self.account)
+        _, selected_id, _, _ = chan.get_stream()
+        self.assertEqual(selected_id, 102)
+        self.assertEqual(tp_calls, ["called"])
+
+        # Stopping p2 must restore third_party_wrapper cleanly
+        p2.stop(context={"reason": "stack_test"})
+        self.assertIs(channels_mod.Channel.get_stream, third_party_wrapper)
+
+    def test_concurrent_stop_mid_selection_no_attribute_error(self):
+        """Stopping Trimarr mid-selection must not raise AttributeError from ACTIVE_PLUGIN turning None."""
+        channels_mod = sys.modules["apps.channels.models"]
+        vod_views = sys.modules["apps.proxy.vod_proxy.views"]
+        orig_get = self.fake_redis.get
+        state = {"fired": False, "plugin": self.plugin}
+
+        def stop_on_first_get(key):
+            if not state["fired"]:
+                state["fired"] = True
+                state["plugin"].stop(context={"reason": "concurrent_stop"})
+            return orig_get(key)
+
+        self.fake_redis.get = stop_on_first_get
+
+        # 1. Live Channel.get_stream mid-selection stop
+        self.fake_redis.set("profile_connections:101", 2)
+        self.fake_redis.set("profile_connections:102", 0)
+        self.fake_redis.set("profile_connections:103", 1)
+        chan = channels_mod.Channel(self.account)
+        _, live_pid, err, ok = chan.get_stream()
+        self.assertTrue(state["fired"])
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        self.assertIn(live_pid, (101, 102, 103))
+
+        # 2. VOD _get_m3u_profile mid-selection stop
+        self.plugin = self.plugin_mod.Plugin()
+        state["plugin"] = self.plugin
+        state["fired"] = False
+        vod_res = vod_views._get_m3u_profile(self.account, None, session_id="race-stop")
+        self.assertTrue(state["fired"])
+        self.assertIsNotNone(vod_res)
+        self.assertIn(vod_res[0].id, (101, 102, 103))
 
 
 if __name__ == "__main__":
